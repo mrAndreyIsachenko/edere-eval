@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edere-eval"
+version = "0.1.0"
+description = "Zero-dependency patch AST verifier, outcome grader & DPO/SFT record emitter for AI coding agents."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Andrey Isachenko"}]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["ai-agents", "coding-agent", "evaluation", "ast", "dpo", "patch-verification"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/mrAndreyIsachenko/edere-eval"
+Repository = "https://github.com/mrAndreyIsachenko/edere-eval"
+Issues = "https://github.com/mrAndreyIsachenko/edere-eval/issues"
+
+[project.scripts]
+edere = "edere_eval.cli:main"
+edere-eval = "edere_eval.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["edere_eval"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
