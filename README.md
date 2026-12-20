@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24945467.svg)](https://doi.org/10.5281/zenodo.24945467)
 
 <p align="center">
   <img src="./assets/edere-square.svg" alt="edere-eval Sator Square terminal session" width="100%">
@@ -30,21 +31,27 @@ uvx --from edere-eval edere verify-response \
   --max-cot-words 45 \
   --require-tool-json
 
-# 3. Harvest secret-scrubbed DPO pairs (Tier-1 failed patch -> Tier-2 green patch)
-uvx --from edere-eval edere harvest \
-  --state-dir ~/.local/share/agent-harness/state \
-  -o verified_dpo.jsonl
+# 3. Verify a coordinated disclosure / bug-bounty bundle (Gate 1a..3: Producer->Sink, <=14d blame, 0 LaTeX/host paths)
+uvx edere-eval gate ./bundle_dir --strict-ready --json
+
+# 4. Harvest permissive-SPDX SecGym-Wild Twin Pairs (UNPATCHED + PAIRED-SAFE) with 90d-PVR redaction & DPO
+uvx edere-eval harvest --format secgym-twin \
+  --source ./verified_episodes.json \
+  --out secgym_twins.jsonl \
+  --dpo-out paired_safe_dpo.jsonl \
+  --summary-json secgym_summary.json
 ```
 
 ---
 
-## Deterministic Gates (`v0.2.0`)
+## Deterministic Gates (`v0.3.0`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
 | `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `test_tampering`, `test_regression` | Validates `.py` AST + duplicate dict keys, `.json` and `.toml` syntax, `--allow-file` path confinement, `HEAD` vs working-tree public function/class survival, and test `assert` / `test_*` non-deletion before running `-t`. |
 | `edere verify-response` | `pass`, `unbalanced_think`, `cot_budget_exceeded`, `invalid_tool_call`, `invalid_diff` | Verifies `<think>...</think>` balance (explicitly rewarding `0`-word `<think></think>` on trivial edits), strict `<tool_call>` JSON payloads with zero surrounding prose, or valid unified diff hunks. |
-| `edere harvest` | JSONL DPO emitter | Groups supervised runs by `(directory, task_id)`, pairs failed Tier-1 patches against subsequent `validation_passed` patches, redacts API keys, and outputs `{prompt, chosen, rejected, rejected_reason}` records ready for `tenet-lab` / `tenet-foundry`. |
+| `edere gate` | `pass`, `gate0`, `gate1a`, `gate1b`, `gate2a`, `gate2b`, `gate2d`, `gate3` | Enforces untrusted external `Producer -> In-Repo Sink` (rejecting `internal`/`self-DoS`), `<=14d` non-shallow blame freshness, live `HEAD` revert/rule checks, `$0`-fee & scope-exclusion rerouting (`github-pvr`), differential `RED -> GREEN` repro flip, and zero raw LaTeX `$$` or leaked `/Users/...` paths. |
+| `edere harvest` | `dpo` & `secgym-twin` emitters | Mines supervised coding DPO pairs **or** compiles permissive-SPDX (`MIT / Apache-2.0 / BSD`) `UNPATCHED` + `PAIRED-SAFE` Twin Pairs with automatic 90-day PVR repo-slug redaction, Paired-SAFE false-positive DPO pairs, and $\mathrm{Gap}_{\text{RH}}$ holdout scoring. |
 
 ---
 

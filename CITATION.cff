@@ -10,9 +10,9 @@ authors:
     orcid: "https://orcid.org/0009-0008-0461-4954"
 repository-code: "https://github.com/mrAndreyIsachenko/edere-eval"
 url: "https://tenet-lab.org"
-license: Apache-2.0
-version: 0.2.0
-date-released: "2026-12-10"
+license: MIT
+version: 0.3.0
+date-released: "2026-12-20"
 references:
   - type: software
     title: "Tenet Lab Software Archive"
