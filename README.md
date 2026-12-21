@@ -13,6 +13,8 @@
 
 `edere-eval` (CLI: `edere`, from Latin *ēdere* — *to produce, verify, bring forth*) is a **zero-LLM, zero-dependency** quality oracle for AI coding agents and RLVR / DPO data pipelines. It catches silent structural defects that slip past naive exit-code checks — dropped public symbols, weakened test assertions, out-of-scope file edits, duplicate dict keys, malformed `<tool_call>` payloads — and mines verified `rejected → chosen` DPO pairs from multi-tier agent runs.
 
+> **Hosted GitHub App (`Edere PR Gate`):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) to enforce zero-nitpick `Layer-0` anti-test-tampering checks (`$0`, `<200 ms`) plus cross-file `Caller / Sibling` & `Fix-Bypass` invariant verification automatically on every pull request (`Contents: Read-only`; unlimited free checks on public OSS repositories, 10 free PR checks on private repositories).
+
 ---
 
 ## 10-Second Quickstart (`0` Dependencies)
