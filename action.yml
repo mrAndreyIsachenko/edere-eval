@@ -1,0 +1,68 @@
+name: 'Edere Silent PR Gate (Layer-0 Anti-Sabotage)'
+description: 'Deterministic $0 AST gate catching AI agent test tampering, skipped assertions, duplicate dict keys, and syntax errors.'
+author: 'Tenet Lab'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  base-ref:
+    description: 'Base git ref or SHA to diff the pull request against.'
+    required: false
+    default: '${{ github.event.pull_request.base.sha }}'
+  allow-symbol-drop:
+    description: 'Allow removing public top-level symbols without failing the gate.'
+    required: false
+    default: 'true'
+  test-command:
+    description: 'Optional test command to run after the static AST checks pass.'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Edere Silent PR Gate
+      shell: bash
+      env:
+        EDERE_BASE_REF: ${{ inputs.base-ref }}
+        EDERE_ALLOW_SYMBOL_DROP: ${{ inputs.allow-symbol-drop }}
+        EDERE_TEST_COMMAND: ${{ inputs.test-command }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "${EDERE_BASE_REF:-}" ] && ! git cat-file -e "${EDERE_BASE_REF}^{commit}" 2>/dev/null; then
+          if ! git fetch --no-tags origin "${EDERE_BASE_REF}"; then
+            git fetch --no-tags --depth=1 origin "${EDERE_BASE_REF}"
+          fi
+        fi
+
+        python3 -m pip install --quiet "${GITHUB_ACTION_PATH}"
+
+        extra=()
+        if [ "${EDERE_ALLOW_SYMBOL_DROP}" = "true" ]; then
+          extra+=(--allow-symbol-drop)
+        fi
+        if [ -n "${EDERE_TEST_COMMAND}" ]; then
+          extra+=(-t "${EDERE_TEST_COMMAND}")
+        fi
+
+        set +e
+        edere check --base-ref "${EDERE_BASE_REF}" "${extra[@]}"
+        rc=$?
+        set -e
+
+        {
+          echo "## Edere Silent PR Gate (Layer-0)"
+          if [ "${rc}" -eq 0 ]; then
+            echo "- Status: PASSED"
+          else
+            echo "- Status: BLOCKED (exit ${rc})"
+          fi
+          echo "- Checked ref: \`${EDERE_BASE_REF}\`"
+          echo ""
+          echo "For full cross-file Caller/Sibling invariant checks, install the GitHub App:"
+          echo "[Edere Guard](https://github.com/apps/edere-guard)"
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+        exit "${rc}"

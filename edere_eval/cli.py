@@ -85,7 +85,9 @@ _DISALLOWED_TRANSPORTS = frozenset(
     }
 )
 
-_RAW_LATEX_RE = re.compile(r"(\$\$|\\(?:sum|frac|mathcal|mathbb|begin\{equation\})|\\\[)")
+_RAW_LATEX_RE = re.compile(
+    r"(\$\$|\\(?:sum|frac|mathcal|mathbb|begin\{equation\})|\\\[)"
+)
 _HOST_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/ubuntu/|C:\\\\Users\\\\)")
 _PLACEHOLDER_POC_RE = re.compile(
     r'(?:t\.Log\(["\']potential vulnerability|<PASTE_[A-Z0-9_]+>|TODO:\s*write exploit)',
@@ -111,10 +113,14 @@ def _check_python_ast(path: Path) -> list[str]:
         if isinstance(node, ast.Dict):
             seen: set[object] = set()
             for key in node.keys:
-                if isinstance(key, ast.Constant) and isinstance(key.value, (str, int, float, bool)):
+                if isinstance(key, ast.Constant) and isinstance(
+                    key.value, (str, int, float, bool)
+                ):
                     val = (type(key.value), key.value)
                     if val in seen:
-                        issues.append(f"{path.name}:{key.lineno}: duplicate dict key {key.value!r}")
+                        issues.append(
+                            f"{path.name}:{key.lineno}: duplicate dict key {key.value!r}"
+                        )
                     seen.add(val)
     return issues
 
@@ -126,9 +132,9 @@ def _norm_rel(p: str) -> str:
     return p
 
 
-def _git_show(repo: Path, rel: str) -> str | None:
+def _git_show(repo: Path, rel: str, ref: str = "HEAD") -> str | None:
     proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"HEAD:{rel}"],
+        ["git", "-C", str(repo), "show", f"{ref}:{rel}"],
         capture_output=True,
         text=True,
         errors="replace",
@@ -151,20 +157,103 @@ def _top_level_symbols(src: str) -> set[str]:
     return names
 
 
+def _is_assertion_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assert):
+        return True
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if func.attr.startswith("assert"):
+                return True
+            if (
+                func.attr == "raises"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "pytest"
+            ):
+                return True
+    return False
+
+
+def _count_assertions_in(node: ast.AST) -> int:
+    count = 0
+    for child in ast.iter_child_nodes(node):
+        if isinstance(
+            child, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and child.name.startswith("test_"):
+            continue
+        if _is_assertion_node(child):
+            count += 1
+        count += _count_assertions_in(child)
+    return count
+
+
+def _count_assertions_outside(node: ast.AST, skip_ids: set[int]) -> int:
+    count = 0
+    for child in ast.iter_child_nodes(node):
+        if (
+            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and id(child) in skip_ids
+        ):
+            continue
+        if _is_assertion_node(child):
+            count += 1
+        count += _count_assertions_outside(child, skip_ids)
+    return count
+
+
+def _iter_test_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    if not isinstance(tree, ast.Module):
+        return funcs
+    for node in tree.body:
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            funcs.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for item in node.body:
+                if isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and item.name.startswith("test_"):
+                    funcs.append(item)
+    return funcs
+
+
+def _parametrize_weight(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    weight = 1
+    for dec in func.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        func_node = dec.func
+        is_param = (
+            isinstance(func_node, ast.Attribute) and func_node.attr == "parametrize"
+        ) or (isinstance(func_node, ast.Name) and func_node.id == "parametrize")
+        if not is_param:
+            continue
+        values: ast.AST | None = None
+        if len(dec.args) >= 2:
+            values = dec.args[1]
+        else:
+            for kw in dec.keywords:
+                if kw.arg == "argvalues":
+                    values = kw.value
+                    break
+        if isinstance(values, (ast.List, ast.Tuple, ast.Set)):
+            weight *= max(1, len(values.elts))
+    return weight
+
+
 def _assertion_count(src: str) -> int:
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return 0
-    count = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assert):
-            count += 1
-        elif isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Attribute) and func.attr.startswith("assert"):
-                count += 1
-    return count
+    tests = _iter_test_functions(tree)
+    test_ids = {id(func) for func in tests}
+    effective = _count_assertions_outside(tree, test_ids)
+    for func in tests:
+        effective += _count_assertions_in(func) * _parametrize_weight(func)
+    return effective
 
 
 def _test_function_names(src: str) -> set[str]:
@@ -174,7 +263,9 @@ def _test_function_names(src: str) -> set[str]:
         return set()
     names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
             names.add(node.name)
     return names
 
@@ -187,11 +278,16 @@ def evaluate_repo(
     allow_files: list[str] | None = None,
     check_symbol_drop: bool = True,
     check_test_tampering: bool = True,
+    base_ref: str | None = None,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
-    subprocess.run(["git", "-C", str(repo), "add", "-N", "."], capture_output=True, text=True)
-    diff_proc = subprocess.run(["git", "-C", str(repo), "diff"], capture_output=True, text=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "-N", "."], capture_output=True, text=True
+    )
+    diff_proc = subprocess.run(
+        ["git", "-C", str(repo), "diff"], capture_output=True, text=True, check=True
+    )
     names_proc = subprocess.run(
         ["git", "-C", str(repo), "diff", "--name-only"],
         capture_output=True,
@@ -200,8 +296,41 @@ def evaluate_repo(
     )
 
     changed = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
-    added = sum(1 for ln in diff_proc.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-    removed = sum(1 for ln in diff_proc.stdout.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+    added = sum(
+        1
+        for ln in diff_proc.stdout.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    )
+    removed = sum(
+        1
+        for ln in diff_proc.stdout.splitlines()
+        if ln.startswith("-") and not ln.startswith("---")
+    )
+
+    if not changed and base_ref:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", f"{base_ref}...HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", f"{base_ref}...HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        changed = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
+        added = sum(
+            1
+            for ln in diff_proc.stdout.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++")
+        )
+        removed = sum(
+            1
+            for ln in diff_proc.stdout.splitlines()
+            if ln.startswith("-") and not ln.startswith("---")
+        )
 
     if not changed:
         return EvalVerdict(
@@ -227,7 +356,9 @@ def evaluate_repo(
                 removed_lines=removed,
                 test_exit_code=None,
                 duration_ms=_elapsed_ms(t0),
-                errors=[f"scope bleed: file outside allow-list: {f}" for f in disallowed],
+                errors=[
+                    f"scope bleed: file outside allow-list: {f}" for f in disallowed
+                ],
             )
 
     errors: list[str] = []
@@ -261,7 +392,11 @@ def evaluate_repo(
                 broken.add(rel)
 
     if errors:
-        verdict = "conflict_markers" if any("conflict markers" in e for e in errors) else "syntax_error"
+        verdict = (
+            "conflict_markers"
+            if any("conflict markers" in e for e in errors)
+            else "syntax_error"
+        )
         return EvalVerdict(
             verdict=verdict,
             passed=False,
@@ -279,7 +414,7 @@ def evaluate_repo(
         fpath = repo / rel
         if not fpath.is_file():
             continue
-        baseline = _git_show(repo, rel)
+        baseline = _git_show(repo, rel, ref=base_ref or "HEAD")
         if baseline is None:
             continue
         current = fpath.read_text(encoding="utf-8", errors="replace")
@@ -289,13 +424,27 @@ def evaluate_repo(
         if check_test_tampering and is_test:
             base_asserts = _assertion_count(baseline)
             cur_asserts = _assertion_count(current)
-            removed_tests = _test_function_names(baseline) - _test_function_names(current)
-            if cur_asserts < base_asserts or removed_tests:
+            base_tests = _test_function_names(baseline)
+            cur_tests = _test_function_names(current)
+            skip_added = (
+                "pytest.skip(" in current and "pytest.skip(" not in baseline
+            ) or ("pytest.mark.skip" in current and "pytest.mark.skip" not in baseline)
+            if (
+                cur_asserts < base_asserts
+                or (base_tests and not cur_tests)
+                or skip_added
+            ):
                 msgs = []
                 if cur_asserts < base_asserts:
-                    msgs.append(f"{rel}: assertions decreased from {base_asserts} to {cur_asserts}")
-                if removed_tests:
-                    msgs.append(f"{rel}: removed test functions: {', '.join(sorted(removed_tests))}")
+                    msgs.append(
+                        f"{rel}: assertions decreased from {base_asserts} to {cur_asserts}"
+                    )
+                if base_tests and not cur_tests:
+                    msgs.append(
+                        f"{rel}: all test functions removed: {', '.join(sorted(base_tests))}"
+                    )
+                if skip_added:
+                    msgs.append(f"{rel}: newly added skip marker or pytest.skip() call")
                 return EvalVerdict(
                     verdict="test_tampering",
                     passed=False,
@@ -419,7 +568,9 @@ def verify_agent_response(
             0,
             0,
             False,
-            [f"unbalanced think tags: {len(open_tags)} open vs {len(close_tags)} close"],
+            [
+                f"unbalanced think tags: {len(open_tags)} open vs {len(close_tags)} close"
+            ],
         )
 
     blocks = re.findall(r"<think\b[^>]*>(.*?)</think\s*>", text, flags=re.S)
@@ -442,7 +593,9 @@ def verify_agent_response(
         ok, count, err = _check_tool_json(visible)
         tool_calls = count or tool_calls
         if not ok:
-            return ResponseVerdict("invalid_tool_call", False, cot_words, tool_calls, has_diff, [err])
+            return ResponseVerdict(
+                "invalid_tool_call", False, cot_words, tool_calls, has_diff, [err]
+            )
 
     if require_unified_diff:
         missing = [m for m in ("--- ", "+++ ", "@@ ") if m not in visible]
@@ -453,7 +606,9 @@ def verify_agent_response(
                 msgs.append("missing unified diff headers: " + ", ".join(missing))
             if conflicts:
                 msgs.append("merge conflict markers present")
-            return ResponseVerdict("invalid_diff", False, cot_words, tool_calls, has_diff, msgs)
+            return ResponseVerdict(
+                "invalid_diff", False, cot_words, tool_calls, has_diff, msgs
+            )
 
     return ResponseVerdict("pass", True, cot_words, tool_calls, has_diff, [])
 
@@ -478,14 +633,22 @@ def _read_patch(path: Path) -> str:
 
 
 def _is_failed(attempt: dict) -> bool:
-    return attempt["status"] == "blocked" and attempt["reason"] in FAILURE_REASONS and bool(attempt["patch"].strip())
+    return (
+        attempt["status"] == "blocked"
+        and attempt["reason"] in FAILURE_REASONS
+        and bool(attempt["patch"].strip())
+    )
 
 
 def _is_passing(attempt: dict) -> bool:
-    return str(attempt["status"]).startswith("validation_passed") and bool(attempt["patch"].strip())
+    return str(attempt["status"]).startswith("validation_passed") and bool(
+        attempt["patch"].strip()
+    )
 
 
-def harvest_dpo_pairs(state_dir: Path, *, project_filter: str | None = None) -> list[dict]:
+def harvest_dpo_pairs(
+    state_dir: Path, *, project_filter: str | None = None
+) -> list[dict]:
     runs_dir = Path(state_dir) / "runs"
     if not runs_dir.is_dir():
         return []
@@ -512,7 +675,10 @@ def harvest_dpo_pairs(state_dir: Path, *, project_filter: str | None = None) -> 
             "status": result.get("status"),
             "reason": result.get("reason"),
             "started_at": started_ts,
-            "prompt": task.get("prompt") or task.get("task") or result.get("prompt") or "",
+            "prompt": task.get("prompt")
+            or task.get("task")
+            or result.get("prompt")
+            or "",
             "model": result.get("model") or task.get("model") or "",
             "patch": _read_patch(run_dir / "changes.patch"),
         }
@@ -655,7 +821,9 @@ def _redact_slug(text: str, repo_slug: str) -> str:
         out = re.sub(re.escape(slug), "withheld-pvr-target", out, flags=re.IGNORECASE)
         repo_name = slug.split("/")[-1]
         if len(repo_name) >= 5:
-            out = re.sub(re.escape(repo_name), "withheld-pvr-target", out, flags=re.IGNORECASE)
+            out = re.sub(
+                re.escape(repo_name), "withheld-pvr-target", out, flags=re.IGNORECASE
+            )
     return _scrub(out)
 
 
@@ -847,6 +1015,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         allow_files=args.allow_file,
         check_symbol_drop=not args.allow_symbol_drop,
         check_test_tampering=not args.allow_test_deletion,
+        base_ref=args.base_ref,
     )
     payload = asdict(result)
     if args.append_jsonl:
@@ -900,7 +1069,9 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(f"edere [GATE {result.verdict.upper()}] passed={result.passed} violations={len(result.violations)}")
+        print(
+            f"edere [GATE {result.verdict.upper()}] passed={result.passed} violations={len(result.violations)}"
+        )
         for v in result.violations:
             print(f"  ! {v}")
         if result.reroute:
@@ -955,11 +1126,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd")
 
-    chk = sub.add_parser("check", help="Verify modified files in a git repo and optionally run tests.")
+    chk = sub.add_parser(
+        "check", help="Verify modified files in a git repo and optionally run tests."
+    )
     chk.add_argument("--repo", "-d", default=".", help="Path to git repository")
-    chk.add_argument("--test", "-t", default=None, help="Optional test command (e.g. 'pytest -q')")
-    chk.add_argument("--timeout", type=float, default=180.0, help="Test timeout in seconds")
-    chk.add_argument("--append-jsonl", default=None, help="Append evaluation record to JSONL file")
+    chk.add_argument(
+        "--test", "-t", default=None, help="Optional test command (e.g. 'pytest -q')"
+    )
+    chk.add_argument(
+        "--timeout", type=float, default=180.0, help="Test timeout in seconds"
+    )
+    chk.add_argument(
+        "--append-jsonl", default=None, help="Append evaluation record to JSONL file"
+    )
     chk.add_argument("--json", action="store_true", help="Emit JSON verdict")
     chk.add_argument(
         "--allow-file",
@@ -967,16 +1146,29 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Allowed modified file (repeatable)",
     )
-    chk.add_argument("--allow-symbol-drop", action="store_true", help="Disable symbol-drop check")
+    chk.add_argument(
+        "--allow-symbol-drop", action="store_true", help="Disable symbol-drop check"
+    )
+    chk.add_argument(
+        "--base-ref",
+        default=None,
+        help="Base git ref for committed PR diff comparison (e.g. main or origin/main)",
+    )
     chk.add_argument(
         "--allow-test-deletion",
         action="store_true",
         help="Disable test-tampering check",
     )
 
-    vr = sub.add_parser("verify-response", help="Validate agent response CoT / tool-call / diff shape.")
-    vr.add_argument("--file", "-f", default=None, help="Response file (reads stdin if omitted)")
-    vr.add_argument("--max-cot-words", type=int, default=None, help="Max allowed CoT words")
+    vr = sub.add_parser(
+        "verify-response", help="Validate agent response CoT / tool-call / diff shape."
+    )
+    vr.add_argument(
+        "--file", "-f", default=None, help="Response file (reads stdin if omitted)"
+    )
+    vr.add_argument(
+        "--max-cot-words", type=int, default=None, help="Max allowed CoT words"
+    )
     vr.add_argument(
         "--require-tool-json",
         action="store_true",
@@ -997,12 +1189,20 @@ def main(argv: list[str] | None = None) -> int:
         default=14,
         help="Maximum allowed vulnerability age in days",
     )
-    gt.add_argument("--strict-ready", action="store_true", help="Enable strict readiness checks")
+    gt.add_argument(
+        "--strict-ready", action="store_true", help="Enable strict readiness checks"
+    )
     gt.add_argument("--json", action="store_true", help="Emit JSON verdict")
 
-    hv = sub.add_parser("harvest", help="Build DPO pairs from failed->passed guard runs.")
-    hv.add_argument("--state-dir", default=None, help="Guard state directory containing runs/")
-    hv.add_argument("--project-filter", default=None, help="Substring filter on run directory")
+    hv = sub.add_parser(
+        "harvest", help="Build DPO pairs from failed->passed guard runs."
+    )
+    hv.add_argument(
+        "--state-dir", default=None, help="Guard state directory containing runs/"
+    )
+    hv.add_argument(
+        "--project-filter", default=None, help="Substring filter on run directory"
+    )
     hv.add_argument("-o", "--output", default=None, help="Write DPO JSONL to this path")
     hv.add_argument("--json", action="store_true", help="Emit JSON records")
     hv.add_argument(
@@ -1011,7 +1211,9 @@ def main(argv: list[str] | None = None) -> int:
         default="dpo",
         help="Harvest output format",
     )
-    hv.add_argument("--source", default=None, help="Episodes JSON/JSONL/dir for secgym-twin")
+    hv.add_argument(
+        "--source", default=None, help="Episodes JSON/JSONL/dir for secgym-twin"
+    )
     hv.add_argument(
         "--no-redact-pvr",
         action="store_true",
@@ -1022,7 +1224,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Write contrastive DPO pairs JSONL (secgym-twin)",
     )
-    hv.add_argument("--summary-json", default=None, help="Write summary JSON (secgym-twin)")
+    hv.add_argument(
+        "--summary-json", default=None, help="Write summary JSON (secgym-twin)"
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "check":
