@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edere-eval"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency patch AST verifier, security triage gate (Gate 1a..3) & SecGym/DPO harvester."
 readme = "README.md"
 license = {text = "MIT"}
