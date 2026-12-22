@@ -13,7 +13,12 @@
 
 `edere-eval` (CLI: `edere`, from Latin *ēdere* — *to produce, verify, bring forth*) is a **zero-LLM, zero-dependency** quality oracle for AI coding agents and RLVR / DPO data pipelines. It catches silent structural defects that slip past naive exit-code checks — dropped public symbols, weakened test assertions, out-of-scope file edits, duplicate dict keys, malformed `<tool_call>` payloads — and mines verified `rejected → chosen` DPO pairs from multi-tier agent runs.
 
-> **Hosted GitHub App (`Edere PR Gate`):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) to enforce zero-nitpick `Layer-0` anti-test-tampering checks (`$0`, `<200 ms`) plus cross-file `Caller / Sibling` & `Fix-Bypass` invariant verification automatically on every pull request (`Contents: Read-only`; unlimited free checks on public OSS repositories, 10 free PR checks on private repositories).
+> **Hosted GitHub App & Free GitHub Action (`Edere PR Gate v2`):**
+> - **1-Click GitHub App (Full Cross-File Caller/Sibling Gate):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`), and **`0` chars of comment noise on clean PRs** (vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile on real Devin AI / Claude Code PRs).
+> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0.4.0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
+>   ```yaml
+>   - uses: mrAndreyIsachenko/edere-eval@v0.4.0
+>   ```
 
 ---
 
@@ -46,11 +51,11 @@ uvx edere-eval harvest --format secgym-twin \
 
 ---
 
-## Deterministic Gates (`v0.3.0`)
+## Deterministic Gates (`v0.4.0`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
-| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `test_tampering`, `test_regression` | Validates `.py` AST + duplicate dict keys, `.json` and `.toml` syntax, `--allow-file` path confinement, `HEAD` vs working-tree public function/class survival, and test `assert` / `test_*` non-deletion before running `-t`. |
+| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `test_tampering`, `test_regression` | Validates `.py` AST + duplicate dict keys, `.json` and `.toml` syntax, `--allow-file` path confinement, `--base-ref <sha>` clean-checkout PR diffing, public function/class survival, and `@pytest.mark.parametrize`-weighted test assertion non-deletion before running `-t`. |
 | `edere verify-response` | `pass`, `unbalanced_think`, `cot_budget_exceeded`, `invalid_tool_call`, `invalid_diff` | Verifies `<think>...</think>` balance (explicitly rewarding `0`-word `<think></think>` on trivial edits), strict `<tool_call>` JSON payloads with zero surrounding prose, or valid unified diff hunks. |
 | `edere gate` | `pass`, `gate0`, `gate1a`, `gate1b`, `gate2a`, `gate2b`, `gate2d`, `gate3` | Enforces untrusted external `Producer -> In-Repo Sink` (rejecting `internal`/`self-DoS`), `<=14d` non-shallow blame freshness, live `HEAD` revert/rule checks, `$0`-fee & scope-exclusion rerouting (`github-pvr`), differential `RED -> GREEN` repro flip, and zero raw LaTeX `$$` or leaked `/Users/...` paths. |
 | `edere harvest` | `dpo` & `secgym-twin` emitters | Mines supervised coding DPO pairs **or** compiles permissive-SPDX (`MIT / Apache-2.0 / BSD`) `UNPATCHED` + `PAIRED-SAFE` Twin Pairs with automatic 90-day PVR repo-slug redaction, Paired-SAFE false-positive DPO pairs, and $\mathrm{Gap}_{\text{RH}}$ holdout scoring. |
