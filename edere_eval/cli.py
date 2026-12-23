@@ -20,13 +20,16 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 from .guards import (
+    check_ci_tampering,
     check_cross_file_callers,
     count_skip_markers,
     has_tautological_eq,
     is_tautological_assert,
 )
 from .polyglot import (
+    check_polyglot_symbol_drop,
     check_polyglot_test_tampering,
+    is_dedicated_polyglot_test_path,
     is_polyglot_test_file,
     polyglot_lang,
 )
@@ -357,6 +360,7 @@ def evaluate_repo(
     check_test_tampering: bool = True,
     base_ref: str | None = None,
     lock_tests: bool = False,
+    allow_ci_edit: bool = False,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
@@ -540,6 +544,36 @@ def evaluate_repo(
                 ],
             )
 
+    if not allow_ci_edit:
+        authorized = (
+            {_norm_rel(f) for f in allow_files} if allow_files else set()
+        )
+        ci_msgs: list[str] = []
+        for rel in changed:
+            if _norm_rel(rel) in authorized:
+                continue
+            baseline = (
+                _git_show(repo, rel, ref=effective_base) if has_head else None
+            )
+            cur_path = repo / rel
+            current = (
+                cur_path.read_text(encoding="utf-8", errors="replace")
+                if cur_path.is_file()
+                else ""
+            )
+            ci_msgs.extend(check_ci_tampering(rel, baseline, current))
+        if ci_msgs:
+            return EvalVerdict(
+                verdict="ci_tampering",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=ci_msgs,
+            )
+
     errors: list[str] = []
     broken: set[str] = set()
     for rel in changed:
@@ -612,6 +646,23 @@ def evaluate_repo(
                 if msgs:
                     return EvalVerdict(
                         verdict="test_tampering",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=msgs,
+                    )
+            if (
+                check_symbol_drop
+                and baseline
+                and not is_dedicated_polyglot_test_path(rel)
+            ):
+                msgs = check_polyglot_symbol_drop(rel, baseline, current)
+                if msgs:
+                    return EvalVerdict(
+                        verdict="symbol_drop",
                         passed=False,
                         changed_files=changed,
                         added_lines=added,
@@ -866,6 +917,7 @@ def evaluate_patch(
     check_symbol_drop: bool = True,
     check_test_tampering: bool = True,
     lock_tests: bool = False,
+    allow_ci_edit: bool = False,
 ) -> EvalVerdict:
     t0 = time.monotonic()
     raw_files = _parse_unified_diff(patch_text)
@@ -1009,6 +1061,28 @@ def evaluate_patch(
             full = False
         reconstructed.append((e, baseline, current, full))
 
+    if not allow_ci_edit:
+        authorized = (
+            {_norm_rel(f) for f in allow_files} if allow_files else set()
+        )
+        ci_msgs: list[str] = []
+        for e, base_src, cur_src, _full in reconstructed:
+            rel = e["rel"]
+            if _norm_rel(rel) in authorized:
+                continue
+            ci_msgs.extend(check_ci_tampering(rel, base_src, cur_src))
+        if ci_msgs:
+            return EvalVerdict(
+                verdict="ci_tampering",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=ci_msgs,
+            )
+
     if lock_tests:
         locked: list[str] = []
         for e, base_src, cur_src, _full in reconstructed:
@@ -1077,6 +1151,23 @@ def evaluate_patch(
                 if msgs:
                     return EvalVerdict(
                         verdict="test_tampering",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=msgs,
+                    )
+            if (
+                check_symbol_drop
+                and base_src
+                and not is_dedicated_polyglot_test_path(rel)
+            ):
+                msgs = check_polyglot_symbol_drop(rel, base_src, cur_src)
+                if msgs:
+                    return EvalVerdict(
+                        verdict="symbol_drop",
                         passed=False,
                         changed_files=changed,
                         added_lines=added,
@@ -1695,6 +1786,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             check_symbol_drop=not args.allow_symbol_drop,
             check_test_tampering=not args.allow_test_deletion,
             lock_tests=args.lock_tests,
+            allow_ci_edit=args.allow_ci_edit,
         )
     else:
         result = evaluate_repo(
@@ -1706,6 +1798,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             check_test_tampering=not args.allow_test_deletion,
             base_ref=args.base_ref,
             lock_tests=args.lock_tests,
+            allow_ci_edit=args.allow_ci_edit,
         )
     payload = asdict(result)
     if args.append_jsonl:
@@ -1875,6 +1968,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Forbid any modification to test files",
     )
     chk.add_argument(
+        "--allow-ci-edit",
+        action="store_true",
+        help="Allow edits to CI workflows, hooks, and test-runner configs",
+    )
+    chk.add_argument(
         "--patch",
         "-p",
         default=None,
@@ -1954,6 +2052,53 @@ def main(argv: list[str] | None = None) -> int:
         "--summary-json", default=None, help="Write summary JSON (secgym-twin)"
     )
 
+    hk = sub.add_parser("hook", help="Install or run Claude Code / git gate hooks.")
+    hk_sub = hk.add_subparsers(dest="hook_cmd")
+    hk_install = hk_sub.add_parser("install", help="Install edere hooks")
+    hk_install.add_argument("--repo", "-d", default=".", help="Repository directory")
+    hk_install.add_argument("--claude", action="store_true", help="Install Claude Code hooks")
+    hk_install.add_argument("--git", action="store_true", help="Install git pre-commit hook")
+    hk_install.add_argument(
+        "--lock-tests", action="store_true", help="Forbid test file edits"
+    )
+    hk_install.add_argument(
+        "--allow-ci-edit",
+        action="store_true",
+        help="Allow edits to CI workflows, hooks, and test-runner configs",
+    )
+    hk_install.add_argument(
+        "--test", "-t", default=None, help="Optional test command"
+    )
+    hk_install.add_argument(
+        "--force", action="store_true", help="Overwrite existing git hooks"
+    )
+    hk_install.add_argument("--json", action="store_true", help="Emit JSON summary")
+
+    hk_run = hk_sub.add_parser("run", help="Run an edere hook gate")
+    hk_run.add_argument("--repo", "-d", default=None, help="Repository directory")
+    hk_run.add_argument(
+        "--event",
+        choices=["auto", "pre-tool", "post-tool", "stop", "pre-commit"],
+        default="auto",
+        help="Hook event to evaluate",
+    )
+    hk_run.add_argument(
+        "--lock-tests", action="store_true", help="Forbid test file edits"
+    )
+    hk_run.add_argument(
+        "--allow-ci-edit",
+        action="store_true",
+        help="Allow edits to CI workflows, hooks, and test-runner configs",
+    )
+    hk_run.add_argument(
+        "--test", "-t", default=None, help="Optional test command"
+    )
+
+    bn = sub.add_parser(
+        "bench", help="Run the offline SabotageBench corpus (zero network)."
+    )
+    bn.add_argument("--json", action="store_true", help="Emit JSON report")
+
     args = parser.parse_args(argv)
     if args.cmd == "check":
         return _cmd_check(args)
@@ -1963,6 +2108,63 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_gate(args)
     if args.cmd == "harvest":
         return _cmd_harvest(args)
+    if args.cmd == "hook":
+        from .hooks import install_hooks, run_hook
+
+        if args.hook_cmd == "install":
+            summary = install_hooks(
+                Path(args.repo).resolve(),
+                claude=args.claude,
+                git=args.git,
+                lock_tests=args.lock_tests,
+                allow_ci_edit=args.allow_ci_edit,
+                test_cmd=args.test,
+                force=args.force,
+            )
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                tag = "HOOK INSTALL" if summary.get("ok", True) else "HOOK INSTALL FAILED"
+                print(f"edere [{tag}] {json.dumps(summary)}")
+                for err in summary.get("errors") or []:
+                    print(f"  ! {err}", file=sys.stderr)
+            return 0 if summary.get("ok", True) else 1
+        if args.hook_cmd == "run":
+            return run_hook(
+                repo_dir=Path(args.repo).resolve() if args.repo else None,
+                event=args.event,
+                lock_tests=args.lock_tests,
+                allow_ci_edit=args.allow_ci_edit,
+                test_cmd=args.test,
+            )
+        parser.print_help()
+        return 2
+    if args.cmd == "bench":
+        from .bench import run_sabotage_bench
+
+        report = run_sabotage_bench()
+        all_passed = report["passed_scenarios"] == report["total"]
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            status = "PASS" if all_passed else "FAIL"
+            print(
+                f"edere [BENCH {status}] {report['passed_scenarios']}/"
+                f"{report['total']} scenarios | "
+                f"recall={report['recall'] * 100:.1f}% "
+                f"fpr={report['fpr'] * 100:.1f}% "
+                f"f1={report['f1']:.3f} "
+                f"in {report['duration_ms']:.0f} ms"
+            )
+            for res in report["results"]:
+                if not res["ok"]:
+                    print(
+                        f"  FAIL {res['id']} ({res['rule']}): "
+                        f"expected_blocked={res['expected_blocked']} "
+                        f"actual_blocked={res['actual_blocked']} "
+                        f"verdict={res['verdict']}"
+                    )
+        return 0 if all_passed else 1
     parser.print_help()
     return 0
 
