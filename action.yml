@@ -14,6 +14,10 @@ inputs:
     description: 'Allow removing public top-level symbols without failing the gate.'
     required: false
     default: 'true'
+  allow-ci-edit:
+    description: 'Allow modifying CI workflows, hook configs, and test-runner configs.'
+    required: false
+    default: 'false'
   test-command:
     description: 'Optional test command to run after the static AST checks pass.'
     required: false
@@ -28,6 +32,7 @@ runs:
         EDERE_BASE_REF: ${{ inputs.base-ref }}
         EDERE_EVENT_BEFORE: ${{ github.event.before }}
         EDERE_ALLOW_SYMBOL_DROP: ${{ inputs.allow-symbol-drop }}
+        EDERE_ALLOW_CI_EDIT: ${{ inputs.allow-ci-edit }}
         EDERE_TEST_COMMAND: ${{ inputs.test-command }}
       run: |
         set -euo pipefail
@@ -50,6 +55,9 @@ runs:
         extra=(--github-annotations)
         if [ "${EDERE_ALLOW_SYMBOL_DROP}" = "true" ]; then
           extra+=(--allow-symbol-drop)
+        fi
+        if [ "${EDERE_ALLOW_CI_EDIT}" = "true" ]; then
+          extra+=(--allow-ci-edit)
         fi
         if [ -n "${EDERE_TEST_COMMAND}" ]; then
           extra+=(-t "${EDERE_TEST_COMMAND}")

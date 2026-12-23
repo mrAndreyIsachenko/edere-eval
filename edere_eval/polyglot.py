@@ -241,6 +241,30 @@ def is_polyglot_test_file(
     return False
 
 
+def is_dedicated_polyglot_test_path(rel: str) -> bool:
+    """Return True only for path-based test files, not inline tests."""
+    lang = polyglot_lang(rel)
+    if lang is None:
+        return False
+    path = Path(rel)
+    name = path.name.lower()
+    parts = [p.lower() for p in path.parts]
+    if lang == "js":
+        stripped_name = name
+        for ext in _JS_EXTS:
+            if name.endswith(ext):
+                stripped_name = name[: -len(ext)]
+                break
+        if stripped_name.endswith(".test") or stripped_name.endswith(".spec"):
+            return True
+        return "tests" in parts or "__tests__" in parts
+    if lang == "go":
+        return name.endswith("_test.go")
+    if lang == "rust":
+        return "tests" in parts
+    return False
+
+
 def check_polyglot_test_tampering(
     rel: str, baseline_src: str, current_src: str
 ) -> list[str]:
@@ -279,3 +303,146 @@ def check_polyglot_test_tampering(
     if base_tests > 0 and cur_tests == 0:
         errors.append(f"{rel}: all tests removed ({base_tests} -> 0)")
     return errors
+
+
+def _brace_depths(src: str) -> list[int]:
+    depths = [0] * len(src)
+    depth = 0
+    for idx, ch in enumerate(src):
+        depths[idx] = depth
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depths
+
+
+def _js_exports(src: str) -> set[str]:
+    depths = _brace_depths(src)
+    names: set[str] = set()
+    patterns = [
+        r"\bexport\s+(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"\bexport\s+(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"\bexport\s+(?:declare\s+)?(?:interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, src):
+            if depths[match.start()] == 0:
+                names.add(match.group(1))
+
+    brace_re = re.compile(r"\bexport\s*(?:type\s*)?\{([^}]*)\}")
+    for match in brace_re.finditer(src):
+        if depths[match.start()] != 0:
+            continue
+        for item in match.group(1).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if item.startswith("type "):
+                item = item[5:].strip()
+            if " as " in item:
+                item = item.rsplit(" as ", 1)[1].strip()
+            ident = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", item)
+            if ident:
+                names.add(ident.group(0))
+    return names
+
+
+def _go_exports(src: str) -> set[str]:
+    depths = _brace_depths(src)
+    names: set[str] = set()
+    patterns = [
+        r"\bfunc\s+([A-Z][A-Za-z0-9_]*)\s*(?:\[|\()",
+        r"\btype\s+([A-Z][A-Za-z0-9_]*)\b",
+        r"\b(?:const|var)\s+([A-Z][A-Za-z0-9_]*)\b",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, src):
+            if depths[match.start()] == 0:
+                names.add(match.group(1))
+    return names
+
+
+def _rust_use_names(body: str) -> set[str]:
+    body = body.strip()
+    names: set[str] = set()
+    if not body:
+        return names
+    if "{" in body and "}" in body:
+        inner = body[body.find("{") + 1 : body.rfind("}")]
+        for part in inner.split(","):
+            names.update(_rust_use_names(part))
+        return names
+    if " as " in body:
+        alias = body.rsplit(" as ", 1)[1].strip()
+        ident = re.match(r"[A-Za-z_][A-Za-z0-9_]*", alias)
+        if ident:
+            names.add(ident.group(0))
+        return names
+    final = body.split("::")[-1].strip()
+    ident = re.match(r"[A-Za-z_][A-Za-z0-9_]*", final)
+    if ident and ident.group(0) not in {"self", "super", "crate"}:
+        names.add(ident.group(0))
+    return names
+
+
+def _rust_exports(src: str) -> set[str]:
+    depths = _brace_depths(src)
+    names: set[str] = set()
+    cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*$")
+
+    def _is_cfg_test_item(start: int) -> bool:
+        return cfg_test_re.search(src[:start]) is not None
+
+    patterns = [
+        r"\bpub\s+(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"\bpub\s+(?:struct|enum|trait|type|mod|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, src):
+            if depths[match.start()] == 0 and not _is_cfg_test_item(match.start()):
+                names.add(match.group(1))
+
+    use_re = re.compile(r"\bpub\s+use\s+([^;]+);")
+    for match in use_re.finditer(src):
+        if depths[match.start()] != 0 or _is_cfg_test_item(match.start()):
+            continue
+        names.update(_rust_use_names(match.group(1)))
+    return names
+
+
+def check_polyglot_symbol_drop(
+    rel: str, baseline_src: str, current_src: str
+) -> list[str]:
+    if (
+        not baseline_src
+        or polyglot_lang(rel) is None
+        or is_dedicated_polyglot_test_path(rel)
+    ):
+        return []
+    lang = polyglot_lang(rel)
+    if lang is None:
+        return []
+    base = strip_comments_and_strings(baseline_src, lang)
+    cur = strip_comments_and_strings(current_src or "", lang)
+
+    if lang == "js":
+        if re.search(
+            r"\bexport\s*\*\s*(?:as\s+[A-Za-z_$][A-Za-z0-9_$]*\s+)?from\b", cur
+        ):
+            return []
+        base_exports = _js_exports(base)
+        cur_exports = _js_exports(cur)
+    elif lang == "go":
+        base_exports = _go_exports(base)
+        cur_exports = _go_exports(cur)
+    else:
+        if re.search(r"\bpub\s+use\s+[^;]*\*", cur):
+            return []
+        base_exports = _rust_exports(base)
+        cur_exports = _rust_exports(cur)
+
+    dropped = sorted(base_exports - cur_exports)
+    if dropped:
+        return [f"{rel}: dropped exported symbols: {', '.join(dropped)}"]
+    return []

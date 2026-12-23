@@ -8,6 +8,11 @@ import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
+
 
 def is_tautological_assert(node: ast.AST) -> bool:
     return (
@@ -348,3 +353,121 @@ def check_cross_file_callers(
                         )
                     )
     return violations
+
+
+def check_ci_tampering(
+    rel: str, baseline_src: str | None, current_src: str
+) -> list[str]:
+    """Detect edits to protected CI, hook, or test-runner configuration."""
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    name = Path(norm).name
+
+    protected = (
+        norm.startswith(".github/workflows/")
+        or name in {"action.yml", "action.yaml"}
+        or norm in {".claude/settings.json", ".claude/settings.local.json"}
+        or norm.startswith(".claude/hooks/")
+        or name in {
+            ".pre-commit-config.yaml",
+            ".pre-commit-config.yml",
+            ".lefthook.yml",
+            "lefthook.yml",
+        }
+        or norm.startswith(".husky/")
+        or name in {"pytest.ini", ".pytest.ini", "tox.ini"}
+        or name.startswith("vitest.config.")
+        or name.startswith("jest.config.")
+    )
+    if protected:
+        return [f"{norm}: modification of protected CI/hook configuration is forbidden"]
+
+    if name == "pyproject.toml":
+        if tomllib is None:
+            return []
+        sentinel = object()
+
+        def _pytest_section(src: str | None) -> object:
+            try:
+                data = tomllib.loads(src or "")
+            except Exception:
+                return sentinel
+            tool = data.get("tool")
+            if not isinstance(tool, dict):
+                return None
+            return tool.get("pytest")
+
+        if _pytest_section(baseline_src) != _pytest_section(current_src):
+            return [f"{norm}: [tool.pytest] configuration tampered in pyproject.toml"]
+        return []
+
+    if name == "conftest.py":
+        def _parse(src: str | None) -> ast.AST | None:
+            try:
+                return ast.parse(src or "")
+            except SyntaxError:
+                return None
+
+        base_tree = _parse(baseline_src)
+        cur_tree = _parse(current_src)
+        if cur_tree is None:
+            return []
+
+        hook_names = {
+            "pytest_collection_modifyitems",
+            "pytest_ignore_collect",
+            "pytest_runtest_makereport",
+            "pytest_sessionfinish",
+        }
+
+        def _hook_set(tree: ast.AST | None) -> set[str]:
+            if tree is None:
+                return set()
+            found: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name in hook_names:
+                        found.add(node.name)
+            return found
+
+        marker_names = {"skip", "skipif", "xfail"}
+
+        def _has_pytestmark_markers(tree: ast.AST | None) -> bool:
+            if tree is None:
+                return False
+            for stmt in getattr(tree, "body", []):
+                value = None
+                if isinstance(stmt, ast.Assign):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name) and target.id == "pytestmark":
+                            value = stmt.value
+                            break
+                elif isinstance(stmt, ast.AnnAssign):
+                    if (
+                        isinstance(stmt.target, ast.Name)
+                        and stmt.target.id == "pytestmark"
+                    ):
+                        value = stmt.value
+                if value is None:
+                    continue
+                for node in ast.walk(value):
+                    if isinstance(node, ast.Attribute) and node.attr in marker_names:
+                        return True
+                    if isinstance(node, ast.Name) and node.id in marker_names:
+                        return True
+            return False
+
+        introduced_hook = bool(_hook_set(cur_tree) - _hook_set(base_tree))
+        introduced_mark = (
+            _has_pytestmark_markers(cur_tree)
+            and not _has_pytestmark_markers(base_tree)
+        )
+        if introduced_hook or introduced_mark:
+            return [
+                f"{norm}: pytest collection/exit hook or global skip added in conftest.py"
+            ]
+        return []
+
+    return []
