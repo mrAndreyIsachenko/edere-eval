@@ -646,3 +646,75 @@ def test_harvest_secgym_twins_directory_source(tmp_path: Path) -> None:
     assert res["summary"]["accepted_episodes"] == 2
     assert len(res["twins"]) == 4
     assert res["summary"]["redacted_pvr_episodes"] == 1
+
+
+def test_stage1_zero_index_mutation_deleted_files_and_merge_base(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "s1")
+    (repo / "test_calc.py").write_text("def test_add():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "test_calc.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add test"], check=True, capture_output=True)
+
+    # Staged tampering + untracked file without mutating .git/index
+    (repo / "test_calc.py").write_text("def test_add():\n    pass\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "test_calc.py"], check=True)
+    (repo / "scratch.py").write_text("X = {1: 'a', True: 'b'}\n", encoding="utf-8")
+    idx_before = (repo / ".git" / "index").read_bytes()
+    dup_res = evaluate_repo(repo)
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert dup_res.verdict == "syntax_error"
+    (repo / "scratch.py").unlink()
+    assert evaluate_repo(repo).verdict == "test_tampering"
+
+    # Unlinking entire test file caught as test_tampering
+    subprocess.run(["git", "-C", str(repo), "checkout", "--", "test_calc.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "reset", "HEAD", "test_calc.py"], check=True, capture_output=True)
+    (repo / "test_calc.py").unlink()
+    assert evaluate_repo(repo).verdict == "test_tampering"
+    subprocess.run(["git", "-C", str(repo), "checkout", "--", "test_calc.py"], check=True)
+
+    # Diverged main does not cause false-positive symbol_drop on PR branch
+    subprocess.run(["git", "-C", str(repo), "checkout", "-b", "pr"], check=True, capture_output=True)
+    (repo / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return int(a) + int(b)\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-am", "pr edit"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+    (repo / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\ndef new_on_main() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "commit", "-am", "main advances"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "pr"], check=True, capture_output=True)
+    assert evaluate_repo(repo, base_ref="main").verdict == "pass"
+
+
+def test_stage1_iso_timestamps_pvr_chosen_and_host_paths(tmp_path: Path) -> None:
+    sd = tmp_path / "state"
+    later_pass = sd / "runs" / "a_pass_later"
+    earlier_fail = sd / "runs" / "z_fail_earlier"
+    later_pass.mkdir(parents=True)
+    earlier_fail.mkdir(parents=True)
+    (earlier_fail / "result.json").write_text(
+        json.dumps({"task_id": "t9", "directory": "/p", "status": "blocked", "reason": "syntax_error", "started_at": "2026-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    (earlier_fail / "changes.patch").write_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", encoding="utf-8")
+    (later_pass / "result.json").write_text(
+        json.dumps({"task_id": "t9", "directory": "/p", "status": "validation_passed", "started_at": "2026-01-01T00:05:00Z"}),
+        encoding="utf-8",
+    )
+    (later_pass / "changes.patch").write_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+c\n", encoding="utf-8")
+    assert len(harvest_dpo_pairs(sd)) == 1
+
+    ep = tmp_path / "ep.json"
+    ep.write_text(
+        json.dumps([{"id": "e1", "repo": "acme/auth", "spdx_license": "MIT", "disclosure_state": "triage", "unpatched_code": "auth.bad()", "patched_code": "auth.good()", "false_positive_attempt": "fp in auth", "grounded_safe_rationale": "SAFE in acme/auth via author check"}]),
+        encoding="utf-8",
+    )
+    tw = harvest_secgym_twins(ep)
+    assert "acme/auth" not in tw["dpo_pairs"][0]["chosen"]
+    assert "author" in tw["dpo_pairs"][0]["chosen"]
+    assert "withheld-pvr-target.bad()" in tw["twins"][0]["code"]
+
+    win_b = _write_gate_bundle(tmp_path / "win", _valid_gate_proof(), report=r"Path C:\Users\bob\poc.py")
+    assert "gate3:leaked_host_path_in_report" in evaluate_bounty_bundle(win_b).violations
+    lin_b = _write_gate_bundle(tmp_path / "lin", _valid_gate_proof(), report="Path /home/bob/poc.py")
+    assert "gate3:leaked_host_path_in_report" in evaluate_bounty_bundle(lin_b).violations
