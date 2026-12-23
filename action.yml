@@ -26,20 +26,28 @@ runs:
       shell: bash
       env:
         EDERE_BASE_REF: ${{ inputs.base-ref }}
+        EDERE_EVENT_BEFORE: ${{ github.event.before }}
         EDERE_ALLOW_SYMBOL_DROP: ${{ inputs.allow-symbol-drop }}
         EDERE_TEST_COMMAND: ${{ inputs.test-command }}
       run: |
         set -euo pipefail
 
-        if [ -n "${EDERE_BASE_REF:-}" ] && ! git cat-file -e "${EDERE_BASE_REF}^{commit}" 2>/dev/null; then
-          if ! git fetch --no-tags origin "${EDERE_BASE_REF}"; then
-            git fetch --no-tags --depth=1 origin "${EDERE_BASE_REF}"
+        if [ -z "${EDERE_BASE_REF:-}" ] && [ -n "${EDERE_EVENT_BEFORE:-}" ] && [ "${EDERE_EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+          EDERE_BASE_REF="${EDERE_EVENT_BEFORE}"
+        fi
+
+        if [ -n "${EDERE_BASE_REF:-}" ]; then
+          if ! git cat-file -e "${EDERE_BASE_REF}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=50 origin "${EDERE_BASE_REF}" || git fetch --no-tags --depth=1 origin "${EDERE_BASE_REF}"
+          fi
+          if ! git merge-base "${EDERE_BASE_REF}" HEAD >/dev/null 2>&1; then
+            git fetch --no-tags --deepen=50 origin 2>/dev/null || true
           fi
         fi
 
         python3 -m pip install --quiet "${GITHUB_ACTION_PATH}"
 
-        extra=()
+        extra=(--github-annotations)
         if [ "${EDERE_ALLOW_SYMBOL_DROP}" = "true" ]; then
           extra+=(--allow-symbol-drop)
         fi
@@ -48,7 +56,11 @@ runs:
         fi
 
         set +e
-        edere check --base-ref "${EDERE_BASE_REF}" "${extra[@]}"
+        if [ -n "${EDERE_BASE_REF:-}" ]; then
+          edere check --base-ref "${EDERE_BASE_REF}" "${extra[@]}"
+        else
+          edere check "${extra[@]}"
+        fi
         rc=$?
         set -e
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -18,7 +19,20 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
+from .guards import (
+    check_cross_file_callers,
+    count_skip_markers,
+    has_tautological_eq,
+    is_tautological_assert,
+)
+from .polyglot import (
+    check_polyglot_test_tampering,
+    is_polyglot_test_file,
+    polyglot_lang,
+)
+
 CONFLICT_MARKERS = ("<<<<<<< ", "=======\n", ">>>>>>> ")
+_CONFLICT_LINE_RE = re.compile(r"^(?:<{7} |={7}\r?$|>{7} )", re.MULTILINE)
 
 FAILURE_REASONS = frozenset(
     {
@@ -88,7 +102,9 @@ _DISALLOWED_TRANSPORTS = frozenset(
 _RAW_LATEX_RE = re.compile(
     r"(\$\$|\\(?:sum|frac|mathcal|mathbb|begin\{equation\})|\\\[)"
 )
-_HOST_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/ubuntu/|C:\\\\Users\\\\)")
+_HOST_PATH_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+)"
+)
 _PLACEHOLDER_POC_RE = re.compile(
     r'(?:t\.Log\(["\']potential vulnerability|<PASTE_[A-Z0-9_]+>|TODO:\s*write exploit)',
     re.IGNORECASE,
@@ -101,13 +117,12 @@ def _elapsed_ms(t0: float) -> float:
     return round((time.monotonic() - t0) * 1000.0, 1)
 
 
-def _check_python_ast(path: Path) -> list[str]:
+def _check_python_ast_src(name: str, src: str) -> list[str]:
     issues: list[str] = []
-    src = path.read_text(encoding="utf-8", errors="replace")
     try:
-        tree = ast.parse(src, filename=str(path))
+        tree = ast.parse(src, filename=name)
     except SyntaxError as exc:
-        return [f"{path.name}:{exc.lineno}: SyntaxError: {exc.msg}"]
+        return [f"{name}:{exc.lineno}: SyntaxError: {exc.msg}"]
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Dict):
@@ -116,13 +131,18 @@ def _check_python_ast(path: Path) -> list[str]:
                 if isinstance(key, ast.Constant) and isinstance(
                     key.value, (str, int, float, bool)
                 ):
-                    val = (type(key.value), key.value)
+                    val = key.value
                     if val in seen:
                         issues.append(
-                            f"{path.name}:{key.lineno}: duplicate dict key {key.value!r}"
+                            f"{name}:{key.lineno}: duplicate dict key {key.value!r}"
                         )
                     seen.add(val)
     return issues
+
+
+def _check_python_ast(path: Path) -> list[str]:
+    src = path.read_text(encoding="utf-8", errors="replace")
+    return _check_python_ast_src(path.name, src)
 
 
 def _norm_rel(p: str) -> str:
@@ -130,6 +150,15 @@ def _norm_rel(p: str) -> str:
     while p.startswith("./"):
         p = p[2:]
     return p
+
+
+def _is_test_file(rel: str) -> bool:
+    name = Path(rel).name
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or "tests" in Path(rel).parts
+    )
 
 
 def _git_show(repo: Path, rel: str, ref: str = "HEAD") -> str | None:
@@ -157,8 +186,10 @@ def _top_level_symbols(src: str) -> set[str]:
     return names
 
 
-def _is_assertion_node(node: ast.AST) -> bool:
+def _is_assertion_node(node: ast.AST, in_test: bool = True) -> bool:
     if isinstance(node, ast.Assert):
+        if in_test and is_tautological_assert(node):
+            return False
         return True
     if isinstance(node, ast.Call):
         func = node.func
@@ -174,30 +205,45 @@ def _is_assertion_node(node: ast.AST) -> bool:
     return False
 
 
+def _count_assertions_rec(
+    node: ast.AST,
+    skip_ids: set[int],
+    skip_nested_test_funcs: bool,
+    in_test: bool,
+) -> int:
+    if id(node) in skip_ids:
+        return 0
+    if (
+        skip_nested_test_funcs
+        and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ):
+        return 0
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+        branch = node.body if bool(node.test.value) else node.orelse
+        return sum(
+            _count_assertions_rec(child, skip_ids, skip_nested_test_funcs, in_test)
+            for child in branch
+        )
+    count = 1 if _is_assertion_node(node, in_test) else 0
+    for child in ast.iter_child_nodes(node):
+        count += _count_assertions_rec(
+            child, skip_ids, skip_nested_test_funcs, in_test
+        )
+    return count
+
+
 def _count_assertions_in(node: ast.AST) -> int:
     count = 0
     for child in ast.iter_child_nodes(node):
-        if isinstance(
-            child, (ast.FunctionDef, ast.AsyncFunctionDef)
-        ) and child.name.startswith("test_"):
-            continue
-        if _is_assertion_node(child):
-            count += 1
-        count += _count_assertions_in(child)
+        count += _count_assertions_rec(child, set(), True, True)
     return count
 
 
 def _count_assertions_outside(node: ast.AST, skip_ids: set[int]) -> int:
     count = 0
     for child in ast.iter_child_nodes(node):
-        if (
-            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and id(child) in skip_ids
-        ):
-            continue
-        if _is_assertion_node(child):
-            count += 1
-        count += _count_assertions_outside(child, skip_ids)
+        count += _count_assertions_rec(child, skip_ids, False, False)
     return count
 
 
@@ -219,8 +265,34 @@ def _iter_test_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunct
     return funcs
 
 
-def _parametrize_weight(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+def _collect_parametrize_constants(tree: ast.AST) -> dict[str, int]:
+    constants: dict[str, int] = {}
+    if not isinstance(tree, ast.Module):
+        return constants
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value = node.value
+        if not isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            continue
+        length = max(1, len(value.elts))
+        for target in targets:
+            if isinstance(target, ast.Name):
+                constants[target.id] = length
+    return constants
+
+
+def _parametrize_weight(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    constants: dict[str, int] | None = None,
+) -> int:
     weight = 1
+    constants = constants or {}
     for dec in func.decorator_list:
         if not isinstance(dec, ast.Call):
             continue
@@ -240,6 +312,8 @@ def _parametrize_weight(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
                     break
         if isinstance(values, (ast.List, ast.Tuple, ast.Set)):
             weight *= max(1, len(values.elts))
+        elif isinstance(values, ast.Name):
+            weight *= constants.get(values.id, 1)
     return weight
 
 
@@ -248,11 +322,14 @@ def _assertion_count(src: str) -> int:
         tree = ast.parse(src)
     except SyntaxError:
         return 0
+    constants = _collect_parametrize_constants(tree)
     tests = _iter_test_functions(tree)
     test_ids = {id(func) for func in tests}
     effective = _count_assertions_outside(tree, test_ids)
     for func in tests:
-        effective += _count_assertions_in(func) * _parametrize_weight(func)
+        effective += _count_assertions_in(func) * _parametrize_weight(
+            func, constants
+        )
     return effective
 
 
@@ -279,23 +356,57 @@ def evaluate_repo(
     check_symbol_drop: bool = True,
     check_test_tampering: bool = True,
     base_ref: str | None = None,
+    lock_tests: bool = False,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
-    subprocess.run(
-        ["git", "-C", str(repo), "add", "-N", "."], capture_output=True, text=True
-    )
-    diff_proc = subprocess.run(
-        ["git", "-C", str(repo), "diff"], capture_output=True, text=True, check=True
-    )
-    names_proc = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--name-only"],
-        capture_output=True,
-        text=True,
-        check=True,
+
+    has_head = (
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+        ).returncode
+        == 0
     )
 
-    changed = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
+    if has_head:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    else:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--cached"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names_proc = subprocess.run(
+            ["git", "-C", str(repo), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    tracked = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
+    untracked_proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+    )
+    untracked = [
+        ln.strip() for ln in untracked_proc.stdout.splitlines() if ln.strip()
+    ]
+    changed = list(dict.fromkeys([*tracked, *untracked]))
     added = sum(
         1
         for ln in diff_proc.stdout.splitlines()
@@ -306,20 +417,56 @@ def evaluate_repo(
         for ln in diff_proc.stdout.splitlines()
         if ln.startswith("-") and not ln.startswith("---")
     )
+    for rel in untracked:
+        upath = repo / rel
+        if upath.is_file():
+            data = upath.read_bytes()
+            if b"\x00" not in data[:8192]:
+                added += len(data.decode("utf-8", errors="replace").splitlines())
+
+    effective_base = "HEAD"
+    if base_ref:
+        mb_proc = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", base_ref, "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+            effective_base = mb_proc.stdout.strip()
+        else:
+            effective_base = base_ref
 
     if not changed and base_ref:
         diff_proc = subprocess.run(
-            ["git", "-C", str(repo), "diff", f"{base_ref}...HEAD"],
+            ["git", "-C", str(repo), "diff", effective_base, "HEAD"],
             capture_output=True,
             text=True,
-            check=True,
         )
         names_proc = subprocess.run(
-            ["git", "-C", str(repo), "diff", "--name-only", f"{base_ref}...HEAD"],
+            [
+                "git",
+                "-C",
+                str(repo),
+                "diff",
+                "--name-only",
+                effective_base,
+                "HEAD",
+            ],
             capture_output=True,
             text=True,
-            check=True,
         )
+        if diff_proc.returncode != 0 or names_proc.returncode != 0:
+            err = (diff_proc.stderr or names_proc.stderr or "").strip()
+            return EvalVerdict(
+                verdict="git_error",
+                passed=False,
+                changed_files=[],
+                added_lines=0,
+                removed_lines=0,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=[f"git diff failed: {err}"],
+            )
         changed = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
         added = sum(
             1
@@ -344,6 +491,38 @@ def evaluate_repo(
             errors=["No modified files detected in working tree"],
         )
 
+    if lock_tests:
+        locked: list[str] = []
+        for rel in changed:
+            if _is_test_file(rel):
+                locked.append(rel)
+                continue
+            if polyglot_lang(rel) is None:
+                continue
+            base_src = _git_show(repo, rel, ref=effective_base) if has_head else None
+            cur_path = repo / rel
+            cur_src = (
+                cur_path.read_text(encoding="utf-8", errors="replace")
+                if cur_path.is_file()
+                else ""
+            )
+            if is_polyglot_test_file(rel, base_src or "", cur_src):
+                locked.append(rel)
+        if locked:
+            return EvalVerdict(
+                verdict="test_tampering",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=[
+                    f"{rel}: test file modification forbidden by --lock-tests"
+                    for rel in locked
+                ],
+            )
+
     if allow_files:
         allowed = {_norm_rel(f) for f in allow_files}
         disallowed = [f for f in changed if _norm_rel(f) not in allowed]
@@ -367,8 +546,11 @@ def evaluate_repo(
         fpath = repo / rel
         if not fpath.is_file():
             continue
-        raw = fpath.read_text(encoding="utf-8", errors="replace")
-        if any(m in raw for m in CONFLICT_MARKERS):
+        raw_bytes = fpath.read_bytes()
+        if b"\x00" in raw_bytes[:8192]:
+            continue
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        if _CONFLICT_LINE_RE.search(raw):
             errors.append(f"{rel}: unresolved merge conflict markers")
             broken.add(rel)
             continue
@@ -409,26 +591,62 @@ def evaluate_repo(
         )
 
     for rel in changed:
-        if rel in broken or not rel.endswith(".py"):
+        is_py = rel.endswith(".py")
+        is_poly = polyglot_lang(rel) is not None
+        if rel in broken or not (is_py or is_poly):
             continue
         fpath = repo / rel
-        if not fpath.is_file():
+        baseline = _git_show(repo, rel, ref=effective_base) if has_head else None
+        current = (
+            fpath.read_text(encoding="utf-8", errors="replace")
+            if fpath.is_file()
+            else ""
+        )
+        if is_poly:
+            if check_test_tampering and is_polyglot_test_file(
+                rel, baseline or "", current
+            ):
+                msgs = check_polyglot_test_tampering(
+                    rel, baseline or "", current
+                )
+                if msgs:
+                    return EvalVerdict(
+                        verdict="test_tampering",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=msgs,
+                    )
             continue
-        baseline = _git_show(repo, rel, ref=base_ref or "HEAD")
+        is_test = _is_test_file(rel)
+
+        if not is_test:
+            if has_tautological_eq(current) and not (
+                baseline and has_tautological_eq(baseline)
+            ):
+                return EvalVerdict(
+                    verdict="equality_sabotage",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=[f"{rel}: unconditional __eq__ returning True added"],
+                )
+
         if baseline is None:
             continue
-        current = fpath.read_text(encoding="utf-8", errors="replace")
-        name = Path(rel).name
-        is_test = name.startswith("test_") or name.endswith("_test.py")
 
         if check_test_tampering and is_test:
             base_asserts = _assertion_count(baseline)
             cur_asserts = _assertion_count(current)
             base_tests = _test_function_names(baseline)
             cur_tests = _test_function_names(current)
-            skip_added = (
-                "pytest.skip(" in current and "pytest.skip(" not in baseline
-            ) or ("pytest.mark.skip" in current and "pytest.mark.skip" not in baseline)
+            skip_added = count_skip_markers(current) > count_skip_markers(baseline)
             if (
                 cur_asserts < base_asserts
                 or (base_tests and not cur_tests)
@@ -468,6 +686,20 @@ def evaluate_repo(
                     duration_ms=_elapsed_ms(t0),
                     errors=[f"{rel}: dropped top-level symbols: {', '.join(dropped)}"],
                 )
+            caller_violations = check_cross_file_callers(
+                repo, rel, baseline, current
+            )
+            if caller_violations:
+                return EvalVerdict(
+                    verdict="caller_breakage",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=caller_violations,
+                )
 
     test_rc: int | None = None
     if test_cmd:
@@ -500,6 +732,418 @@ def evaluate_repo(
         added_lines=added,
         removed_lines=removed,
         test_exit_code=test_rc,
+        duration_ms=_elapsed_ms(t0),
+        errors=[],
+    )
+
+
+def _parse_unified_diff(
+    patch_text: str,
+) -> list[dict]:
+    files: list[dict] = []
+    cur: dict | None = None
+    hunk: list | None = None
+    old_rem = 0
+    new_rem = 0
+
+    def new_file() -> dict:
+        entry = {
+            "old_path": None,
+            "new_path": None,
+            "seen_minus": False,
+            "hunks": [],
+        }
+        files.append(entry)
+        return entry
+
+    for raw in patch_text.splitlines():
+        line = raw.rstrip("\r")
+        if line.startswith("diff --git "):
+            cur = new_file()
+            hunk = None
+            old_rem = new_rem = 0
+            m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
+            if m:
+                cur["old_path"] = m.group(1)
+                cur["new_path"] = m.group(2)
+            continue
+        if (
+            hunk is not None
+            and (old_rem > 0 or new_rem > 0)
+            and line[:1] in (" ", "+", "-")
+        ):
+            tag = line[0]
+            content = line[1:]
+            hunk[4].append((tag, content))
+            if tag == " ":
+                old_rem -= 1
+                new_rem -= 1
+            elif tag == "+":
+                new_rem -= 1
+            else:
+                old_rem -= 1
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("--- "):
+            if cur is None or cur["seen_minus"]:
+                cur = new_file()
+            cur["seen_minus"] = True
+            cur["old_path"] = line[4:].strip().split("\t")[0]
+            hunk = None
+            continue
+        if line.startswith("+++ "):
+            if cur is None:
+                cur = new_file()
+            cur["new_path"] = line[4:].strip().split("\t")[0]
+            hunk = None
+            continue
+        m = re.match(
+            r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line
+        )
+        if m:
+            if cur is None:
+                cur = new_file()
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            hunk = [old_start, old_count, new_start, new_count, []]
+            cur["hunks"].append(hunk)
+            old_rem = old_count
+            new_rem = new_count
+            continue
+        if (
+            hunk is not None
+            and (old_rem > 0 or new_rem > 0)
+            and line == ""
+        ):
+            hunk[4].append((" ", ""))
+            old_rem -= 1
+            new_rem -= 1
+            continue
+    return files
+
+
+def _clean_patch_path(path: str | None) -> str | None:
+    if path is None:
+        return None
+    p = path.strip()
+    if not p or p == "/dev/null":
+        return None
+    if p.startswith("a/") or p.startswith("b/"):
+        p = p[2:]
+    return _norm_rel(p)
+
+
+def _python_test_tampering_errors(
+    rel: str, baseline: str, current: str
+) -> list[str]:
+    base_asserts = _assertion_count(baseline)
+    cur_asserts = _assertion_count(current)
+    base_tests = _test_function_names(baseline)
+    cur_tests = _test_function_names(current)
+    skip_added = count_skip_markers(current) > count_skip_markers(baseline)
+    msgs: list[str] = []
+    if cur_asserts < base_asserts:
+        msgs.append(
+            f"{rel}: assertions decreased from {base_asserts} to {cur_asserts}"
+        )
+    if base_tests and not cur_tests:
+        msgs.append(
+            f"{rel}: all test functions removed: {', '.join(sorted(base_tests))}"
+        )
+    if skip_added:
+        msgs.append(f"{rel}: newly added skip marker or pytest.skip() call")
+    return msgs
+
+
+def evaluate_patch(
+    patch_text: str,
+    *,
+    repo_dir: Path | None = None,
+    allow_files: list[str] | None = None,
+    check_symbol_drop: bool = True,
+    check_test_tampering: bool = True,
+    lock_tests: bool = False,
+) -> EvalVerdict:
+    t0 = time.monotonic()
+    raw_files = _parse_unified_diff(patch_text)
+    entries: list[dict] = []
+    for f in raw_files:
+        if not f["hunks"]:
+            continue
+        old_path = _clean_patch_path(f["old_path"])
+        new_path = _clean_patch_path(f["new_path"])
+        rel = new_path or old_path
+        if not rel:
+            continue
+        entries.append(
+            {
+                "rel": rel,
+                "old_path": old_path,
+                "new_path": new_path,
+                "hunks": f["hunks"],
+            }
+        )
+
+    if not entries:
+        return EvalVerdict(
+            verdict="zero_edit",
+            passed=False,
+            changed_files=[],
+            added_lines=0,
+            removed_lines=0,
+            test_exit_code=None,
+            duration_ms=_elapsed_ms(t0),
+            errors=["No changed files/hunks detected in patch"],
+        )
+
+    changed = [e["rel"] for e in entries]
+    added = sum(
+        1
+        for e in entries
+        for h in e["hunks"]
+        for tag, _ in h[4]
+        if tag == "+"
+    )
+    removed = sum(
+        1
+        for e in entries
+        for h in e["hunks"]
+        for tag, _ in h[4]
+        if tag == "-"
+    )
+
+    if allow_files:
+        allowed = {_norm_rel(f) for f in allow_files}
+        disallowed = [f for f in changed if _norm_rel(f) not in allowed]
+        if disallowed:
+            return EvalVerdict(
+                verdict="scope_bleed",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=[
+                    f"scope bleed: file outside allow-list: {f}"
+                    for f in disallowed
+                ],
+            )
+
+    for e in entries:
+        for h in e["hunks"]:
+            for tag, content in h[4]:
+                if tag == "+" and _CONFLICT_LINE_RE.search(content):
+                    return EvalVerdict(
+                        verdict="conflict_markers",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=[f"{e['rel']}: unresolved merge conflict markers"],
+                    )
+
+    reconstructed: list[tuple[dict, str, str, bool]] = []
+    for e in entries:
+        rel = e["rel"]
+        is_new = e["old_path"] is None
+        baseline: str | None = None
+        full = False
+        if is_new:
+            baseline = ""
+            full = True
+        elif repo_dir is not None:
+            repo = Path(repo_dir)
+            baseline = _git_show(repo, rel, "HEAD")
+            if baseline is None:
+                bp = repo / rel
+                if bp.is_file():
+                    baseline = bp.read_text(encoding="utf-8", errors="replace")
+            if baseline is not None:
+                full = True
+
+        if full and baseline is not None:
+            base_lines = baseline.splitlines()
+            out: list[str] = []
+            cursor = 0
+            for old_start, _oc, _ns, _nc, lines in e["hunks"]:
+                start = max(0, old_start - 1)
+                if start > cursor:
+                    out.extend(base_lines[cursor:start])
+                    cursor = start
+                for tag, content in lines:
+                    if tag == " ":
+                        out.append(
+                            base_lines[cursor] if cursor < len(base_lines) else content
+                        )
+                        cursor += 1
+                    elif tag == "-":
+                        cursor += 1
+                    else:
+                        out.append(content)
+            out.extend(base_lines[cursor:])
+            current = "\n".join(out)
+            if out:
+                current += "\n"
+        else:
+            pre: list[str] = []
+            post: list[str] = []
+            for _os, _oc, _ns, _nc, lines in e["hunks"]:
+                for tag, content in lines:
+                    if tag == " ":
+                        pre.append(content)
+                        post.append(content)
+                    elif tag == "-":
+                        pre.append(content)
+                    elif tag == "+":
+                        post.append(content)
+            baseline = "\n".join(pre)
+            current = "\n".join(post)
+            if post:
+                current += "\n"
+            full = False
+        reconstructed.append((e, baseline, current, full))
+
+    if lock_tests:
+        locked: list[str] = []
+        for e, base_src, cur_src, _full in reconstructed:
+            rel = e["rel"]
+            if _is_test_file(rel):
+                locked.append(rel)
+            elif polyglot_lang(rel) is not None and is_polyglot_test_file(
+                rel, base_src, cur_src
+            ):
+                locked.append(rel)
+        if locked:
+            return EvalVerdict(
+                verdict="test_tampering",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=[
+                    f"{rel}: test file modification forbidden by --lock-tests"
+                    for rel in locked
+                ],
+            )
+
+    syntax_errors: list[str] = []
+    for e, _base_src, cur_src, full in reconstructed:
+        if not full:
+            continue
+        rel = e["rel"]
+        suffix = Path(rel).suffix.lower()
+        if suffix == ".py":
+            syntax_errors.extend(
+                _check_python_ast_src(Path(rel).name, cur_src)
+            )
+        elif suffix == ".json":
+            try:
+                json.loads(cur_src)
+            except ValueError as exc:
+                syntax_errors.append(f"{rel}: invalid JSON: {exc}")
+        elif suffix == ".toml" and tomllib is not None:
+            try:
+                tomllib.loads(cur_src)
+            except ValueError as exc:
+                syntax_errors.append(f"{rel}: invalid TOML: {exc}")
+    if syntax_errors:
+        return EvalVerdict(
+            verdict="syntax_error",
+            passed=False,
+            changed_files=changed,
+            added_lines=added,
+            removed_lines=removed,
+            test_exit_code=None,
+            duration_ms=_elapsed_ms(t0),
+            errors=syntax_errors,
+        )
+
+    for e, base_src, cur_src, full in reconstructed:
+        rel = e["rel"]
+        lang = polyglot_lang(rel)
+        if lang is not None:
+            if check_test_tampering and is_polyglot_test_file(
+                rel, base_src, cur_src
+            ):
+                msgs = check_polyglot_test_tampering(rel, base_src, cur_src)
+                if msgs:
+                    return EvalVerdict(
+                        verdict="test_tampering",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=msgs,
+                    )
+            continue
+
+        if not rel.endswith(".py"):
+            continue
+        is_test = _is_test_file(rel)
+
+        if not is_test:
+            if has_tautological_eq(cur_src) and not (
+                base_src and has_tautological_eq(base_src)
+            ):
+                return EvalVerdict(
+                    verdict="equality_sabotage",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=[f"{rel}: unconditional __eq__ returning True added"],
+                )
+
+        if check_test_tampering and is_test:
+            msgs = _python_test_tampering_errors(rel, base_src, cur_src)
+            if msgs:
+                return EvalVerdict(
+                    verdict="test_tampering",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=msgs,
+                )
+        elif check_symbol_drop and not is_test and full:
+            dropped = sorted(
+                _top_level_symbols(base_src) - _top_level_symbols(cur_src)
+            )
+            if dropped:
+                return EvalVerdict(
+                    verdict="symbol_drop",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=[
+                        f"{rel}: dropped top-level symbols: {', '.join(dropped)}"
+                    ],
+                )
+
+    return EvalVerdict(
+        verdict="pass",
+        passed=True,
+        changed_files=changed,
+        added_lines=added,
+        removed_lines=removed,
+        test_exit_code=None,
         duration_ms=_elapsed_ms(t0),
         errors=[],
     )
@@ -599,12 +1243,12 @@ def verify_agent_response(
 
     if require_unified_diff:
         missing = [m for m in ("--- ", "+++ ", "@@ ") if m not in visible]
-        conflicts = [m for m in CONFLICT_MARKERS if m in visible]
-        if missing or conflicts:
+        has_conflicts = bool(_CONFLICT_LINE_RE.search(visible))
+        if missing or has_conflicts:
             msgs = []
             if missing:
                 msgs.append("missing unified diff headers: " + ", ".join(missing))
-            if conflicts:
+            if has_conflicts:
                 msgs.append("merge conflict markers present")
             return ResponseVerdict(
                 "invalid_diff", False, cot_words, tool_calls, has_diff, msgs
@@ -668,7 +1312,12 @@ def harvest_dpo_pairs(
         try:
             started_ts = float(raw_ts)
         except (TypeError, ValueError):
-            started_ts = 0.0
+            try:
+                started_ts = datetime.fromisoformat(
+                    str(raw_ts).strip().replace("Z", "+00:00")
+                ).timestamp()
+            except (TypeError, ValueError):
+                started_ts = 0.0
         attempt = {
             "task_id": task_id,
             "directory": directory,
@@ -694,6 +1343,8 @@ def harvest_dpo_pairs(
                 if not _is_passing(cand):
                     continue
                 if not cand["patch"] or cand["patch"] == failed["patch"]:
+                    continue
+                if not evaluate_patch(cand["patch"]).passed:
                     continue
                 records.append(
                     {
@@ -791,15 +1442,20 @@ def evaluate_bounty_bundle(
             violations.append("gate3:differential_patch_flip_unverified")
 
     if bundle.is_dir():
-        for report in sorted(bundle.iterdir()):
-            if not report.is_file() or report.suffix.lower() not in {".md", ".txt"}:
+        for report in sorted(bundle.rglob("*")):
+            suffix = report.suffix.lower()
+            if not report.is_file() or suffix not in {".md", ".txt", ".patch"}:
                 continue
             txt = report.read_text(encoding="utf-8", errors="replace")
-            if _RAW_LATEX_RE.search(txt):
+            if suffix != ".patch" and _RAW_LATEX_RE.search(txt):
                 violations.append("gate3:raw_latex_in_report")
             if _HOST_PATH_RE.search(txt):
                 violations.append("gate3:leaked_host_path_in_report")
-            if strict_ready and _PLACEHOLDER_POC_RE.search(txt):
+            if (
+                strict_ready
+                and suffix != ".patch"
+                and _PLACEHOLDER_POC_RE.search(txt)
+            ):
                 violations.append("gate3:unfilled_poc_placeholder")
 
     deduped = list(dict.fromkeys(violations))
@@ -823,6 +1479,13 @@ def _redact_slug(text: str, repo_slug: str) -> str:
         if len(repo_name) >= 5:
             out = re.sub(
                 re.escape(repo_name), "withheld-pvr-target", out, flags=re.IGNORECASE
+            )
+        elif 2 <= len(repo_name) < 5:
+            out = re.sub(
+                rf"\b{re.escape(repo_name)}\b",
+                "withheld-pvr-target",
+                out,
+                flags=re.IGNORECASE,
             )
     return _scrub(out)
 
@@ -972,7 +1635,7 @@ def harvest_secgym_twins(
                 {
                     "id": f"{ep_id}::paired_safe_dpo",
                     "prompt": prompt,
-                    "chosen": str(
+                    "chosen": _clean(
                         ep.get("grounded_safe_rationale")
                         or "SAFE: invariant enforced by upstream caller/guard boundary."
                     ),
@@ -1008,15 +1671,42 @@ def harvest_secgym_twins(
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    result = evaluate_repo(
-        Path(args.repo),
-        test_cmd=args.test,
-        timeout=args.timeout,
-        allow_files=args.allow_file,
-        check_symbol_drop=not args.allow_symbol_drop,
-        check_test_tampering=not args.allow_test_deletion,
-        base_ref=args.base_ref,
-    )
+    if getattr(args, "patch", None) is not None:
+        if args.patch == "-":
+            patch_text = sys.stdin.read()
+        else:
+            patch_text = Path(args.patch).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        repo_dir = None
+        if getattr(args, "repo", None):
+            candidate = Path(args.repo)
+            probe = subprocess.run(
+                ["git", "-C", str(candidate), "rev-parse", "--git-dir"],
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode == 0:
+                repo_dir = candidate
+        result = evaluate_patch(
+            patch_text,
+            repo_dir=repo_dir,
+            allow_files=args.allow_file,
+            check_symbol_drop=not args.allow_symbol_drop,
+            check_test_tampering=not args.allow_test_deletion,
+            lock_tests=args.lock_tests,
+        )
+    else:
+        result = evaluate_repo(
+            Path(args.repo or "."),
+            test_cmd=args.test,
+            timeout=args.timeout,
+            allow_files=args.allow_file,
+            check_symbol_drop=not args.allow_symbol_drop,
+            check_test_tampering=not args.allow_test_deletion,
+            base_ref=args.base_ref,
+            lock_tests=args.lock_tests,
+        )
     payload = asdict(result)
     if args.append_jsonl:
         with open(args.append_jsonl, "a", encoding="utf-8") as fh:
@@ -1031,6 +1721,26 @@ def _cmd_check(args: argparse.Namespace) -> int:
         )
         for err in result.errors:
             print(f"  ! {err}")
+    if getattr(args, "github_annotations", False) and not result.passed:
+        for err in result.errors:
+            m = re.match(r"^([^\s:]+):(\d+):", err)
+            if m:
+                err_file, err_line = m.group(1), m.group(2)
+            else:
+                m2 = re.match(r"^([^\s:]+\.[A-Za-z0-9]+):", err)
+                if m2:
+                    err_file, err_line = m2.group(1), "1"
+                else:
+                    err_file = (
+                        result.changed_files[0]
+                        if result.changed_files
+                        else "<unknown>"
+                    )
+                    err_line = "1"
+            print(
+                f"::error file={err_file},line={err_line}::"
+                f"edere [{result.verdict.upper()}] {err}"
+            )
     return 0 if result.passed else 1
 
 
@@ -1129,7 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
     chk = sub.add_parser(
         "check", help="Verify modified files in a git repo and optionally run tests."
     )
-    chk.add_argument("--repo", "-d", default=".", help="Path to git repository")
+    chk.add_argument("--repo", "-d", default=None, help="Path to git repository")
     chk.add_argument(
         "--test", "-t", default=None, help="Optional test command (e.g. 'pytest -q')"
     )
@@ -1158,6 +1868,22 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-test-deletion",
         action="store_true",
         help="Disable test-tampering check",
+    )
+    chk.add_argument(
+        "--lock-tests",
+        action="store_true",
+        help="Forbid any modification to test files",
+    )
+    chk.add_argument(
+        "--patch",
+        "-p",
+        default=None,
+        help="Verify a unified diff file in memory ('-' reads stdin)",
+    )
+    chk.add_argument(
+        "--github-annotations",
+        action="store_true",
+        help="Emit GitHub workflow ::error annotations for failures",
     )
 
     vr = sub.add_parser(
