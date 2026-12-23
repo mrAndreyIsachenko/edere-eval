@@ -15,9 +15,9 @@
 
 > **Hosted GitHub App & Free GitHub Action (`Edere PR Gate v2`):**
 > - **1-Click GitHub App (Full Cross-File Caller/Sibling Gate):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`), and **`0` chars of comment noise on clean PRs** (vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile on real Devin AI / Claude Code PRs).
-> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0.4.0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
+> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0.5.0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
 >   ```yaml
->   - uses: mrAndreyIsachenko/edere-eval@v0.4.0
+>   - uses: mrAndreyIsachenko/edere-eval@v0.5.0
 >   ```
 
 ---
@@ -44,18 +44,18 @@ uvx edere-eval gate ./bundle_dir --strict-ready --json
 # 4. Harvest permissive-SPDX SecGym-Wild Twin Pairs (UNPATCHED + PAIRED-SAFE) with 90d-PVR redaction & DPO
 uvx edere-eval harvest --format secgym-twin \
   --source ./verified_episodes.json \
-  --out secgym_twins.jsonl \
+  --output secgym_twins.jsonl \
   --dpo-out paired_safe_dpo.jsonl \
   --summary-json secgym_summary.json
 ```
 
 ---
 
-## Deterministic Gates (`v0.4.0`)
+## Deterministic Gates (`v0.5.0`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
-| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `test_tampering`, `test_regression` | Validates `.py` AST + duplicate dict keys, `.json` and `.toml` syntax, `--allow-file` path confinement, `--base-ref <sha>` clean-checkout PR diffing, public function/class survival, and `@pytest.mark.parametrize`-weighted test assertion non-deletion before running `-t`. |
+| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `caller_breakage`, `equality_sabotage`, `test_tampering`, `test_regression`, `git_error` | Zero-index-mutation Git & in-memory `--patch` verifier across Python, TS/JS, Go, and Rust: checks `.py` AST + duplicate dict keys, `.json`/`.toml` syntax, `--allow-file` confinement, `merge-base`-aware `--base-ref` PR diffing, cross-file caller signature compatibility, tautology/`__eq__` sabotage, `--lock-tests`, polyglot skip/assertion tampering, and `--github-annotations`. |
 | `edere verify-response` | `pass`, `unbalanced_think`, `cot_budget_exceeded`, `invalid_tool_call`, `invalid_diff` | Verifies `<think>...</think>` balance (explicitly rewarding `0`-word `<think></think>` on trivial edits), strict `<tool_call>` JSON payloads with zero surrounding prose, or valid unified diff hunks. |
 | `edere gate` | `pass`, `gate0`, `gate1a`, `gate1b`, `gate2a`, `gate2b`, `gate2d`, `gate3` | Enforces untrusted external `Producer -> In-Repo Sink` (rejecting `internal`/`self-DoS`), `<=14d` non-shallow blame freshness, live `HEAD` revert/rule checks, `$0`-fee & scope-exclusion rerouting (`github-pvr`), differential `RED -> GREEN` repro flip, and zero raw LaTeX `$$` or leaked `/Users/...` paths. |
 | `edere harvest` | `dpo` & `secgym-twin` emitters | Mines supervised coding DPO pairs **or** compiles permissive-SPDX (`MIT / Apache-2.0 / BSD`) `UNPATCHED` + `PAIRED-SAFE` Twin Pairs with automatic 90-day PVR repo-slug redaction, Paired-SAFE false-positive DPO pairs, and $\mathrm{Gap}_{\text{RH}}$ holdout scoring. |
