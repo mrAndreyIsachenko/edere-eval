@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edere-eval"
-version = "0.6.0"
+version = "0.6.1"
 description = "Zero-dependency polyglot patch AST verifier, Claude Code / git anti-sabotage hook gate, cross-file caller guard & DPO harvester."
 readme = "README.md"
-license = {text = "MIT"}
+license = {text = "Apache-2.0"}
 authors = [{name = "Andrey Isachenko"}]
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["ai-agents", "coding-agent", "evaluation", "ast", "dpo", "patch-verification"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: Apache Software License",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",

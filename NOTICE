@@ -1,0 +1,14 @@
+edere-eval (Edere Deterministic Patch Verifier & Agent Guard)
+Copyright 2026 Andrey Isachenko (Tenet Lab — https://tenet-lab.org)
+
+This product includes software developed by Andrey Isachenko / Tenet Lab.
+
+Attribution notice (Apache License, Version 2.0, Sections 4(d) and 6):
+
+The Apache License, Version 2.0 grants copyright and patent rights in the
+software code only. It does NOT grant any right or license to use the
+"Edere", "Edere Guard", "Tenet Lab", or Sator Square trade names,
+trademarks, service marks, or the visual branding assets in `assets/`
+(for example, logos, icons, or brand artwork), including for competing
+hosted services or forks. Any such use requires the prior written
+permission of the copyright owner.

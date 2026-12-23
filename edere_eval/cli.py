@@ -33,6 +33,7 @@ from .polyglot import (
     is_polyglot_test_file,
     polyglot_lang,
 )
+from .update_check import maybe_notify_pypi_update
 
 CONFLICT_MARKERS = ("<<<<<<< ", "=======\n", ">>>>>>> ")
 _CONFLICT_LINE_RE = re.compile(r"^(?:<{7} |={7}\r?$|>{7} )", re.MULTILINE)
@@ -2100,14 +2101,29 @@ def main(argv: list[str] | None = None) -> int:
     bn.add_argument("--json", action="store_true", help="Emit JSON report")
 
     args = parser.parse_args(argv)
+
+    def _notify() -> None:
+        if not getattr(args, "json", False) and not getattr(
+            args, "github_annotations", False
+        ):
+            maybe_notify_pypi_update()
+
     if args.cmd == "check":
-        return _cmd_check(args)
+        rc = _cmd_check(args)
+        _notify()
+        return rc
     if args.cmd == "verify-response":
-        return _cmd_verify_response(args)
+        rc = _cmd_verify_response(args)
+        _notify()
+        return rc
     if args.cmd == "gate":
-        return _cmd_gate(args)
+        rc = _cmd_gate(args)
+        _notify()
+        return rc
     if args.cmd == "harvest":
-        return _cmd_harvest(args)
+        rc = _cmd_harvest(args)
+        _notify()
+        return rc
     if args.cmd == "hook":
         from .hooks import install_hooks, run_hook
 
@@ -2128,6 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"edere [{tag}] {json.dumps(summary)}")
                 for err in summary.get("errors") or []:
                     print(f"  ! {err}", file=sys.stderr)
+            _notify()
             return 0 if summary.get("ok", True) else 1
         if args.hook_cmd == "run":
             return run_hook(
@@ -2164,6 +2181,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"actual_blocked={res['actual_blocked']} "
                         f"verdict={res['verdict']}"
                     )
+        _notify()
         return 0 if all_passed else 1
     parser.print_help()
     return 0

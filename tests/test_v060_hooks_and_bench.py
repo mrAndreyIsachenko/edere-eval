@@ -6,12 +6,16 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from edere_eval.cli import evaluate_patch, evaluate_repo, main
 from edere_eval.hooks import run_hook
+from edere_eval.update_check import maybe_notify_pypi_update, parse_version_tuple
 
 
 def _write(path: Path, content: str) -> None:
@@ -617,3 +621,113 @@ def test_isolated_git_worktree_shell_e2e(tmp_path: Path) -> None:
     assert ok_commit.returncode == 0, ok_commit.stderr
     pr_chk = subprocess.run([sys.executable, "-m", "edere_eval.cli", "check", "--base-ref", "HEAD~1"], cwd=linked_wt, env=sub_env, capture_output=True, text=True)
     assert pr_chk.returncode == 0 and "[PASS]" in pr_chk.stdout
+
+
+def test_apache2_license_and_quiet_24h_update_check(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    license_text = (repo_root / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text
+    assert "Version 2.0" in license_text
+    assert "3. Grant of Patent License" in license_text
+    assert "6. Trademarks" in license_text
+    notice_path = repo_root / "NOTICE"
+    assert notice_path.is_file()
+    assert "Edere" in notice_path.read_text(encoding="utf-8")
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "Apache-2.0" in pyproject_text
+
+    assert parse_version_tuple("v0.10.0") > parse_version_tuple("0.6.1")
+    assert parse_version_tuple("not-a-version") == ()
+
+    state = {"requests": 0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            state["requests"] += 1
+            body = json.dumps({"info": {"version": "0.10.0"}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/pypi/edere-eval/json"
+    cache_path = tmp_path / "vc.json"
+    try:
+        buf1 = io.StringIO()
+        latest1 = maybe_notify_pypi_update(
+            current_version="0.6.1",
+            env={},
+            cache_path=cache_path,
+            index_url=url,
+            require_tty=False,
+            now=1000.0,
+            stderr=buf1,
+        )
+        assert latest1 == "0.10.0"
+        assert "0.6.1 -> 0.10.0" in buf1.getvalue()
+        assert state["requests"] == 1
+
+        buf2 = io.StringIO()
+        latest2 = maybe_notify_pypi_update(
+            current_version="0.6.1",
+            env={},
+            cache_path=cache_path,
+            index_url=url,
+            require_tty=False,
+            now=2000.0,
+            stderr=buf2,
+        )
+        assert latest2 is None
+        assert buf2.getvalue() == ""
+        assert state["requests"] == 1
+
+        buf3 = io.StringIO()
+        latest3 = maybe_notify_pypi_update(
+            current_version="0.6.1",
+            env={},
+            cache_path=cache_path,
+            index_url=url,
+            require_tty=False,
+            now=1000.0 + 86401.0,
+            stderr=buf3,
+        )
+        assert latest3 == "0.10.0"
+        assert "0.6.1 -> 0.10.0" in buf3.getvalue()
+        assert state["requests"] == 2
+
+        for opt_env in ({"EDERE_NO_UPDATE_CHECK": "1"}, {"CI": "true"}):
+            out = maybe_notify_pypi_update(
+                current_version="0.6.1",
+                env=opt_env,
+                cache_path=tmp_path / "vc_optout.json",
+                index_url=url,
+                require_tty=False,
+                now=1000.0 + 86401.0 * 2,
+                stderr=io.StringIO(),
+            )
+            assert out is None
+        assert state["requests"] == 2
+
+        tty_out = maybe_notify_pypi_update(
+            current_version="0.6.1",
+            env={},
+            cache_path=tmp_path / "vc_tty.json",
+            index_url=url,
+            require_tty=True,
+            now=1000.0 + 86401.0 * 3,
+            stderr=io.StringIO(),
+        )
+        assert tty_out is None
+        assert state["requests"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        time.sleep(0.01)
