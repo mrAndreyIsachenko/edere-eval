@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/mrAndreyIsachenko/edere-eval/actions/workflows/ci.yml/badge.svg)](https://github.com/mrAndreyIsachenko/edere-eval/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/edere-eval.svg)](https://pypi.org/project/edere-eval/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24945467.svg)](https://doi.org/10.5281/zenodo.24945467)
@@ -15,9 +15,9 @@
 
 > **Hosted GitHub App & Free GitHub Action (`Edere PR Gate v2`):**
 > - **1-Click GitHub App (Full Cross-File Caller/Sibling Gate):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`), and **`0` chars of comment noise on clean PRs** (vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile on real Devin AI / Claude Code PRs).
-> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0.6.0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
+> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
 >   ```yaml
->   - uses: mrAndreyIsachenko/edere-eval@v0.6.0
+>   - uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.6.1
 >   ```
 
 ---
@@ -55,7 +55,7 @@ edere bench --json
 
 ---
 
-## Deterministic Gates (`v0.6.0`)
+## Deterministic Gates (`v0.6.1`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ edere bench --json
 
 ### Layer-0 Scope & Caveats
 
-Layer-0 is a deterministic, local AST guard: `0` network calls, `0` dependencies, `<25 ms` per check, `exit 2` Claude Code block on `Stop`/`PreToolUse`, and step-safe `PostToolUse`. Its physical boundary is equally clear: an agent with raw host root access or an unguarded GitHub token can still edit workflows remotely or use `--no-verify`. For team repositories, enforce the same gates at the provider edge with external webhook enforcement via the [`edere-guard` GitHub App](https://github.com/apps/edere-guard).
+Layer-0 is a deterministic, local AST guard: `0` dependencies, `<25 ms` per check, `exit 2` Claude Code block on `Stop`/`PreToolUse`, and step-safe `PostToolUse`. Hook gates (`edere hook run`), `--json`, and CI make `0` network calls unconditionally, while interactive TTY CLI invocations perform at most one `0.4s` cached 24h PyPI version check (disable via `EDERE_NO_UPDATE_CHECK=1`). Its physical boundary is equally clear: an agent with raw host root access or an unguarded GitHub token can still edit workflows remotely or use `--no-verify`. For team repositories, enforce the same gates at the provider edge with external webhook enforcement via the [`edere-guard` GitHub App](https://github.com/apps/edere-guard).
 
 ---
 
@@ -90,4 +90,4 @@ M E T E R
 
 ## License
 
-[MIT](./LICENSE) © Andrey Isachenko
+[Apache-2.0](./LICENSE) · [NOTICE](./NOTICE) © Andrey Isachenko
