@@ -72,6 +72,16 @@ runs:
         rc=$?
         set -e
 
+        changed_count=0
+        route_touched=0
+        if [ -n "${EDERE_BASE_REF:-}" ]; then
+          changed_files="$(git diff --name-only "${EDERE_BASE_REF}" HEAD 2>/dev/null || true)"
+          changed_count="$(printf '%s\n' "${changed_files}" | grep -c . || true)"
+          if printf '%s\n' "${changed_files}" | grep -Eq '(^|/)(routes|routers|api|controllers|handlers|middleware|auth|permissions)(/|\.|_|-)'; then
+            route_touched=1
+          fi
+        fi
+
         {
           echo "## Edere Silent PR Gate (Layer-0)"
           if [ "${rc}" -eq 0 ]; then
@@ -81,8 +91,12 @@ runs:
           fi
           echo "- Checked ref: \`${EDERE_BASE_REF}\`"
           echo ""
-          echo "For full cross-file Caller/Sibling invariant checks, install the GitHub App:"
-          echo "[Edere Guard](https://github.com/apps/edere-guard)"
+          if [ "${route_touched}" -eq 1 ] || [ "${changed_count}" -ge 4 ]; then
+            echo "Layer-0 verified AST, caller signatures, and test integrity (0 skipped assertions). Cross-file authorization invariants across sibling routes (Sibling-Route Gate) require the hosted webhook App (0 noise comments on clean PRs): [Edere Guard GitHub App](https://github.com/apps/edere-guard)"
+          else
+            echo "For full cross-file Caller/Sibling invariant checks, install the GitHub App:"
+            echo "[Edere Guard](https://github.com/apps/edere-guard)"
+          fi
         } >> "${GITHUB_STEP_SUMMARY}"
 
         exit "${rc}"

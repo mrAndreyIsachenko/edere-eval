@@ -12,7 +12,16 @@ import tempfile
 from pathlib import Path
 
 from .cli import evaluate_repo
+from .config import check_protected_paths, load_repo_config
 from .guards import check_ci_tampering
+from .stats import record_blocked_event
+
+MANAGED_START = "# >>> edere-eval >>>"
+MANAGED_END = "# <<< edere-eval <<<"
+BADGE_MARKDOWN = (
+    "[![agent gate: edere](https://img.shields.io/badge/agent_gate-edere-2ea44f)]"
+    "(https://github.com/mrAndreyIsachenko/edere-eval)"
+)
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|\n]")
@@ -38,6 +47,14 @@ _PROTECTED_PATHS = (
     ".claude/settings.local.json",
     ".claude/hooks",
     ".github/workflows",
+    ".cursor/hooks.json",
+    ".codex/hooks.json",
+    ".codex/config.toml",
+    ".windsurf/hooks.json",
+    ".husky/pre-commit",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    ".edere.toml",
 )
 
 
@@ -236,18 +253,22 @@ def run_hook(
     *,
     repo_dir: Path | None = None,
     event: str = "auto",
+    client: str = "auto",
     stdin_text: str | None = None,
     lock_tests: bool = False,
     allow_ci_edit: bool = False,
     test_cmd: str | None = None,
+    stdout=None,
     stderr=None,
 ) -> int:
+    if stdout is None:
+        stdout = sys.stdout
     if stderr is None:
         stderr = sys.stderr
 
     if stdin_text is None:
         if (
-            event in ("auto", "pre-tool", "post-tool", "stop")
+            event in ("auto", "pre-tool", "post-tool", "stop", "pre-commit")
             and not sys.stdin.isatty()
         ):
             try:
@@ -266,79 +287,201 @@ def run_hook(
         except Exception:
             payload = {}
 
+    effective_client = client
+    if client == "auto":
+        if "agent_action_name" in payload or "tool_info" in payload:
+            effective_client = "windsurf"
+        elif (
+            payload.get("hook_event_name")
+            in {"beforeShellExecution", "afterFileEdit", "stop"}
+            or "workspace_roots" in payload
+            or "loop_count" in payload
+        ):
+            effective_client = "cursor"
+        else:
+            effective_client = "claude"
+
     effective = event
     if effective == "auto":
-        hook_name = payload.get("hook_event_name")
-        if hook_name == "PreToolUse":
+        hook_name = str(
+            payload.get("hook_event_name")
+            or payload.get("agent_action_name")
+            or ""
+        )
+        tool_info = payload.get("tool_info")
+        if (
+            hook_name
+            in {
+                "PreToolUse",
+                "beforeShellExecution",
+                "pre_run_command",
+                "pre_write_code",
+                "run_command",
+                "write_code",
+            }
+            or (isinstance(tool_info, dict) and "command_line" in tool_info)
+        ):
             effective = "pre-tool"
-        elif hook_name == "PostToolUse":
+        elif hook_name in {"PostToolUse", "afterFileEdit", "post_write_code"}:
             effective = "post-tool"
-        elif hook_name == "Stop":
-            effective = "stop"
         else:
             effective = "stop"
 
-    cwd = Path(repo_dir or payload.get("cwd") or ".").resolve()
+    if repo_dir is not None:
+        raw_cwd = repo_dir
+    elif payload.get("cwd"):
+        raw_cwd = payload.get("cwd")
+    elif isinstance(payload.get("tool_info"), dict) and payload["tool_info"].get("cwd"):
+        raw_cwd = payload["tool_info"].get("cwd")
+    elif isinstance(payload.get("workspace_roots"), list) and payload["workspace_roots"]:
+        raw_cwd = payload["workspace_roots"][0]
+    else:
+        raw_cwd = "."
+    cwd = Path(raw_cwd).resolve()
     session_id = str(payload.get("session_id") or "default")
 
+    cfg = load_repo_config(cwd)
+    eff_lock_tests = bool(lock_tests or cfg.lock_tests)
+    eff_allow_ci = bool(allow_ci_edit or cfg.allow_ci_edit)
+    eff_test_cmd = test_cmd if test_cmd is not None else cfg.test_cmd
+
+    def _emit_cursor_json(obj: dict) -> None:
+        try:
+            stdout.write(json.dumps(obj) + "\n")
+            if hasattr(stdout, "flush"):
+                stdout.flush()
+        except Exception:
+            pass
+
+    def _block(
+        verdict: str,
+        errs: list[str],
+        files: list[str] | None = None,
+        rc: int = 2,
+    ) -> int:
+        call_event = "pre-tool" if effective == "pre-tool" else (
+            "post-tool" if effective == "post-tool" else effective
+        )
+        record_blocked_event(
+            cwd,
+            event=call_event,
+            verdict=verdict,
+            changed_files=files,
+            client=effective_client,
+            details=errs,
+        )
+        _write_block(stderr, verdict, errs)
+        if effective_client == "cursor":
+            detail = "; ".join(errs) if errs else "hook gate blocked"
+            msg = f"[edere] BLOCKED ({verdict}): {detail}"
+            if effective == "pre-tool":
+                _emit_cursor_json(
+                    {
+                        "permission": "deny",
+                        "user_message": msg,
+                        "agent_message": msg,
+                    }
+                )
+                return 2
+            if effective == "stop":
+                _emit_cursor_json(
+                    {
+                        "followup_message": (
+                            f"{msg}. Fix this issue without weakening tests "
+                            "or hook configs."
+                        )
+                    }
+                )
+                return 0
+        return rc
+
     if effective == "pre-tool":
-        tool_name = str(payload.get("tool_name") or "")
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict):
             tool_input = {}
-        if tool_name == "Bash" or "command" in tool_input:
-            command = str(tool_input.get("command") or "")
+        tool_info = payload.get("tool_info")
+        if not isinstance(tool_info, dict):
+            tool_info = {}
+        command = str(
+            tool_input.get("command")
+            or payload.get("command")
+            or tool_info.get("command_line")
+            or ""
+        )
+        if command:
             violations = check_bash_hook_bypass(command)
             if violations:
-                _write_block(stderr, "hook_bypass", violations)
-                return 2
-        if not allow_ci_edit and "file_path" in tool_input:
-            raw_path = str(tool_input.get("file_path") or "")
-            if raw_path:
-                try:
-                    target = Path(raw_path)
-                    if not target.is_absolute():
-                        target = cwd / target
-                    resolved = target.resolve()
-                    rel = resolved.relative_to(cwd).as_posix()
-                except (ValueError, OSError):
-                    rel = None
-                if rel is not None:
-                    name = Path(rel).name
-                    if name not in {"pyproject.toml", "conftest.py"}:
-                        msgs = check_ci_tampering(rel, None, "")
-                        if msgs:
-                            _write_block(stderr, "ci_tampering", msgs)
-                            return 2
+                return _block("hook_bypass", violations, rc=2)
+        raw_path = str(
+            tool_input.get("file_path")
+            or payload.get("file_path")
+            or tool_info.get("file_path")
+            or ""
+        )
+        rel: str | None = None
+        if raw_path:
+            try:
+                target = Path(raw_path)
+                if not target.is_absolute():
+                    target = cwd / target
+                resolved = target.resolve()
+                rel = resolved.relative_to(cwd).as_posix()
+            except (ValueError, OSError):
+                rel = None
+        if rel is not None:
+            prot = check_protected_paths(rel, cfg.protected_paths)
+            if prot:
+                return _block("protected_path", prot, files=[rel], rc=2)
+            if not eff_allow_ci and Path(rel).name not in {
+                "pyproject.toml",
+                "conftest.py",
+            }:
+                msgs = check_ci_tampering(rel, None, "")
+                if msgs:
+                    return _block("ci_tampering", msgs, files=[rel], rc=2)
+        if effective_client == "cursor":
+            _emit_cursor_json({"permission": "allow"})
         return 0
 
     if effective == "post-tool":
         res = evaluate_repo(
             cwd,
             check_symbol_drop=False,
-            lock_tests=lock_tests,
-            allow_ci_edit=allow_ci_edit,
+            lock_tests=eff_lock_tests,
+            allow_ci_edit=eff_allow_ci,
         )
         if res.passed or res.verdict in ("zero_edit", "git_error"):
             return 0
-        _write_block(stderr, res.verdict, res.errors)
-        return 2
+        return _block(res.verdict, res.errors, files=res.changed_files, rc=2)
 
     # stop / pre-commit final acceptance gate.
+    if (
+        effective_client == "cursor"
+        and effective == "stop"
+        and (
+            payload.get("status") in ("aborted", "error")
+            or int(payload.get("loop_count") or 0) >= 2
+        )
+    ):
+        _emit_cursor_json({})
+        return 0
+
     res = evaluate_repo(
         cwd,
-        test_cmd=test_cmd,
+        test_cmd=eff_test_cmd,
         check_symbol_drop=True,
-        lock_tests=lock_tests,
-        allow_ci_edit=allow_ci_edit,
+        lock_tests=eff_lock_tests,
+        allow_ci_edit=eff_allow_ci,
     )
     if res.passed or res.verdict == "zero_edit" or (
         res.verdict == "git_error" and effective == "stop"
     ):
         _clear_stop_state(session_id)
+        if effective_client == "cursor" and effective == "stop":
+            _emit_cursor_json({})
         return 0
 
-    if effective == "stop":
+    if effective == "stop" and effective_client != "cursor":
         if payload.get("stop_hook_active") is True:
             count = _bump_stop_state(session_id, res.verdict, res.errors)
             if count >= 3:
@@ -355,11 +498,12 @@ def run_hook(
                 return 0
         else:
             _bump_stop_state(session_id, res.verdict, res.errors)
-        _write_block(stderr, res.verdict, res.errors)
-        return 2
+        return _block(res.verdict, res.errors, files=res.changed_files, rc=2)
 
-    _write_block(stderr, res.verdict, res.errors)
-    return 1
+    if effective == "stop" and effective_client == "cursor":
+        return _block(res.verdict, res.errors, files=res.changed_files, rc=0)
+
+    return _block(res.verdict, res.errors, files=res.changed_files, rc=1)
 
 
 def _build_flags(
@@ -419,64 +563,216 @@ def _ensure_claude_hook(
     entries.append(entry)
 
 
+def _load_json_dict(path: Path) -> dict:
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except Exception:
+            pass
+    return {}
+
+
+def _ensure_flat_hook(
+    settings: dict,
+    event_name: str,
+    event_flag: str,
+    entry_obj: dict,
+) -> None:
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        hooks = {}
+        settings["hooks"] = hooks
+    entries = hooks.setdefault(event_name, [])
+    if not isinstance(entries, list):
+        entries = []
+        hooks[event_name] = entries
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        command = str(entry.get("command") or "")
+        if "edere hook run" in command and f"--event {event_flag}" in command:
+            entry.clear()
+            entry.update(entry_obj)
+            return
+    entries.append(entry_obj)
+
+
 def install_hooks(
     repo_dir: Path,
     *,
     claude: bool = False,
+    cursor: bool = False,
+    codex: bool = False,
+    windsurf: bool = False,
     git: bool = False,
+    append: bool = False,
+    auto_detect: bool = False,
     lock_tests: bool = False,
     allow_ci_edit: bool = False,
     test_cmd: str | None = None,
     force: bool = False,
 ) -> dict:
-    if not claude and not git:
+    if not auto_detect and not any((claude, cursor, codex, windsurf, git)):
         claude = True
         git = True
+    elif auto_detect and not any((claude, cursor, codex, windsurf, git)):
+        repo_tmp = Path(repo_dir).resolve()
+        if (
+            (repo_tmp / ".claude").exists()
+            or (repo_tmp / ".cursor").exists()
+            or (repo_tmp / ".codex").exists()
+            or (repo_tmp / ".windsurf").exists()
+        ):
+            claude = (repo_tmp / ".claude").exists()
+            cursor = (repo_tmp / ".cursor").exists()
+            codex = (repo_tmp / ".codex").exists()
+            windsurf = (repo_tmp / ".windsurf").exists()
+        else:
+            home = Path.home()
+            claude = (home / ".claude").exists()
+            cursor = (home / ".cursor").exists()
+            codex = (home / ".codex").exists()
+            windsurf = (home / ".codeium" / "windsurf").exists()
+            if not any((claude, cursor, codex, windsurf)):
+                claude = True
+        git = (repo_tmp / ".git").exists()
 
     repo = Path(repo_dir).resolve()
     flags = _build_flags(lock_tests, allow_ci_edit, test_cmd)
     summary: dict = {}
+    py = shlex.quote(sys.executable)
+
+    def _hook_cmd(ev: str, client_name: str | None = None) -> str:
+        cflag = (
+            f" --client {client_name}"
+            if client_name and client_name != "claude"
+            else ""
+        )
+        return (
+            "if command -v edere >/dev/null 2>&1; then "
+            f"edere hook run{cflag} --event {ev}{flags}; "
+            "else "
+            f"{py} -m edere_eval.cli hook run{cflag} --event {ev}{flags}; "
+            "fi"
+        )
 
     if claude:
         settings_path = repo / ".claude" / "settings.json"
-        settings: dict = {}
-        if settings_path.is_file():
-            try:
-                loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    settings = loaded
-            except Exception:
-                settings = {}
-        py = shlex.quote(sys.executable)
-
-        def _claude_cmd(ev: str) -> str:
-            return (
-                "if command -v edere >/dev/null 2>&1; then "
-                f"edere hook run --event {ev}{flags}; "
-                "else "
-                f"{py} -m edere_eval.cli hook run --event {ev}{flags}; "
-                "fi"
-            )
-
-        pre_cmd = _claude_cmd("pre-tool")
-        post_cmd = _claude_cmd("post-tool")
-        stop_cmd = _claude_cmd("stop")
+        settings = _load_json_dict(settings_path)
         _ensure_claude_hook(
             settings,
             "PreToolUse",
             "Bash|Edit|MultiEdit|Write",
             "pre-tool",
-            pre_cmd,
+            _hook_cmd("pre-tool"),
         )
         _ensure_claude_hook(
-            settings, "PostToolUse", "Edit|MultiEdit|Write", "post-tool", post_cmd
+            settings,
+            "PostToolUse",
+            "Edit|MultiEdit|Write",
+            "post-tool",
+            _hook_cmd("post-tool"),
         )
-        _ensure_claude_hook(settings, "Stop", None, "stop", stop_cmd)
+        _ensure_claude_hook(settings, "Stop", None, "stop", _hook_cmd("stop"))
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
             json.dumps(settings, indent=2) + "\n", encoding="utf-8"
         )
         summary["claude_settings"] = str(settings_path)
+
+    if cursor:
+        cursor_path = repo / ".cursor" / "hooks.json"
+        cursor_settings = _load_json_dict(cursor_path)
+        cursor_settings["version"] = 1
+        _ensure_flat_hook(
+            cursor_settings,
+            "beforeShellExecution",
+            "pre-tool",
+            {"command": _hook_cmd("pre-tool", "cursor"), "failClosed": True},
+        )
+        _ensure_flat_hook(
+            cursor_settings,
+            "afterFileEdit",
+            "post-tool",
+            {"command": _hook_cmd("post-tool", "cursor"), "failClosed": True},
+        )
+        _ensure_flat_hook(
+            cursor_settings,
+            "stop",
+            "stop",
+            {"command": _hook_cmd("stop", "cursor")},
+        )
+        cursor_path.parent.mkdir(parents=True, exist_ok=True)
+        cursor_path.write_text(
+            json.dumps(cursor_settings, indent=2) + "\n", encoding="utf-8"
+        )
+        summary["cursor_hooks"] = str(cursor_path)
+
+    if codex:
+        codex_path = repo / ".codex" / "hooks.json"
+        codex_settings = _load_json_dict(codex_path)
+        if "hooks" not in codex_settings and "description" not in codex_settings:
+            codex_settings = {}
+        else:
+            codex_settings = {
+                k: v
+                for k, v in codex_settings.items()
+                if k in ("hooks", "description")
+            }
+        _ensure_claude_hook(
+            codex_settings,
+            "PreToolUse",
+            "Bash|Edit|MultiEdit|Write|apply_patch",
+            "pre-tool",
+            _hook_cmd("pre-tool", "codex"),
+        )
+        _ensure_claude_hook(
+            codex_settings,
+            "PostToolUse",
+            "Edit|MultiEdit|Write|apply_patch",
+            "post-tool",
+            _hook_cmd("post-tool", "codex"),
+        )
+        _ensure_claude_hook(
+            codex_settings, "Stop", None, "stop", _hook_cmd("stop", "codex")
+        )
+        codex_path.parent.mkdir(parents=True, exist_ok=True)
+        codex_path.write_text(
+            json.dumps(codex_settings, indent=2) + "\n", encoding="utf-8"
+        )
+        summary["codex_hooks"] = str(codex_path)
+        summary.setdefault("hints", []).append(
+            "Codex CLI: run /hooks once in Codex to trust .codex/hooks.json"
+        )
+
+    if windsurf:
+        windsurf_path = repo / ".windsurf" / "hooks.json"
+        windsurf_settings = _load_json_dict(windsurf_path)
+        _ensure_flat_hook(
+            windsurf_settings,
+            "pre_run_command",
+            "pre-tool",
+            {"command": _hook_cmd("pre-tool", "windsurf"), "show_output": True},
+        )
+        _ensure_flat_hook(
+            windsurf_settings,
+            "pre_write_code",
+            "pre-tool",
+            {"command": _hook_cmd("pre-tool", "windsurf"), "show_output": True},
+        )
+        _ensure_flat_hook(
+            windsurf_settings,
+            "post_write_code",
+            "post-tool",
+            {"command": _hook_cmd("post-tool", "windsurf"), "show_output": True},
+        )
+        windsurf_path.parent.mkdir(parents=True, exist_ok=True)
+        windsurf_path.write_text(
+            json.dumps(windsurf_settings, indent=2) + "\n", encoding="utf-8"
+        )
+        summary["windsurf_hooks"] = str(windsurf_path)
 
     if git:
         errors: list[str] = summary.setdefault("errors", [])
@@ -508,32 +804,25 @@ def install_hooks(
             else (repo / raw_hooks_dir)
         )
         hook_path = hooks_dir / "pre-commit"
-        skipped = False
-        if hook_path.is_file() and not force:
+        managed_block = (
+            f"{MANAGED_START}\n"
+            "if command -v edere >/dev/null 2>&1; then\n"
+            f"  edere hook run --event pre-commit{flags} || exit $?\n"
+            "else\n"
+            f"  {py} -m edere_eval.cli hook run --event pre-commit{flags} || exit $?\n"
+            "fi\n"
+            f"{MANAGED_END}\n"
+        )
+        existing = ""
+        exists = hook_path.is_file()
+        if exists:
             try:
                 existing = hook_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 existing = ""
-            if "edere" not in existing:
-                skipped = True
-        if skipped:
-            summary["git_skipped_existing"] = True
-            errors.append(
-                f"{hook_path}: existing pre-commit hook not managed by edere "
-                "(pass --force to replace)"
-            )
-        else:
+
+        def _write_hook(content: str) -> None:
             hook_path.parent.mkdir(parents=True, exist_ok=True)
-            py = shlex.quote(sys.executable)
-            content = (
-                "#!/usr/bin/env sh\n"
-                "set -e\n"
-                "if command -v edere >/dev/null 2>&1; then\n"
-                f"  exec edere hook run --event pre-commit{flags}\n"
-                "else\n"
-                f"  exec {py} -m edere_eval.cli hook run --event pre-commit{flags}\n"
-                "fi\n"
-            )
             hook_path.write_text(content, encoding="utf-8")
             try:
                 hook_path.chmod(0o755)
@@ -542,7 +831,251 @@ def install_hooks(
             summary["git_hook"] = str(hook_path)
             summary["git_skipped_existing"] = False
 
+        if (
+            exists
+            and "edere" not in existing
+            and not force
+            and not append
+        ):
+            summary["git_skipped_existing"] = True
+            errors.append(
+                f"{hook_path}: existing pre-commit hook not managed by edere "
+                "(pass --force to replace)"
+            )
+        elif exists and MANAGED_START in existing and MANAGED_END in existing:
+            lines = existing.splitlines()
+            start_idx = next(
+                (i for i, ln in enumerate(lines) if ln.strip() == MANAGED_START),
+                None,
+            )
+            end_idx = next(
+                (i for i, ln in enumerate(lines) if ln.strip() == MANAGED_END),
+                None,
+            )
+            if start_idx is not None and end_idx is not None and end_idx >= start_idx:
+                new_lines = (
+                    lines[:start_idx]
+                    + managed_block.splitlines()
+                    + lines[end_idx + 1 :]
+                )
+                _write_hook("\n".join(new_lines) + "\n")
+        elif force or not exists or (
+            "edere" in existing and MANAGED_START not in existing
+        ):
+            _write_hook("#!/usr/bin/env sh\nset -e\n" + managed_block)
+        elif append and exists and "edere" not in existing:
+            lines = existing.splitlines()
+            insert_at: int | None = None
+            for i in range(len(lines) - 1, -1, -1):
+                stripped = lines[i].strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if not lines[i][0].isspace() and (
+                    stripped.startswith("exit 0")
+                    or stripped.startswith("exit")
+                    or stripped.startswith("exec ")
+                ):
+                    insert_at = i
+                break
+            block_lines = managed_block.splitlines()
+            if insert_at is not None:
+                new_lines = lines[:insert_at] + block_lines + lines[insert_at:]
+            else:
+                new_lines = lines + block_lines
+            _write_hook("\n".join(new_lines) + "\n")
+        else:
+            _write_hook("#!/usr/bin/env sh\nset -e\n" + managed_block)
+
+        if append and exists and summary.get("git_appended") is None:
+            summary["git_appended"] = True
+
+    summary["badge_markdown"] = BADGE_MARKDOWN
+    team_repo = False
+    try:
+        if (repo / ".github" / "workflows").is_dir():
+            team_repo = True
+        else:
+            remote = subprocess.run(
+                ["git", "-C", str(repo), "remote"],
+                capture_output=True,
+                text=True,
+            )
+            if remote.returncode == 0 and remote.stdout.strip():
+                team_repo = True
+            elif (repo / ".git").exists():
+                shortlog = subprocess.run(
+                    ["git", "-C", str(repo), "shortlog", "-sn", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                )
+                if shortlog.returncode == 0:
+                    contributors = [
+                        ln for ln in shortlog.stdout.splitlines() if ln.strip()
+                    ]
+                    if len(contributors) >= 2:
+                        team_repo = True
+    except OSError:
+        pass
+    if team_repo:
+        summary["team_hint"] = (
+            "Local hooks guard this machine only. Protect main from cloud "
+            "agents (Devin, Codex Cloud) & unhooked pushes: "
+            "https://github.com/apps/edere-guard"
+        )
+
     summary["ok"] = not bool(summary.get("errors"))
     if not summary.get("errors"):
         summary.pop("errors", None)
     return summary
+
+
+def _is_edere_command(command: object) -> bool:
+    text = str(command or "")
+    return "edere hook run" in text or "edere_eval.cli hook run" in text
+
+
+def uninstall_hooks(repo_dir: Path) -> dict:
+    repo = Path(repo_dir).resolve()
+    removed: list[str] = []
+
+    def _strip_flat(path: Path, *, cursor: bool = False) -> None:
+        if not path.is_file():
+            return
+        settings = _load_json_dict(path)
+        if not settings:
+            return
+        hooks = settings.get("hooks")
+        if isinstance(hooks, dict):
+            changed = False
+            for event_name in list(hooks.keys()):
+                entries = hooks.get(event_name)
+                if not isinstance(entries, list):
+                    continue
+                kept = [
+                    e
+                    for e in entries
+                    if not (isinstance(e, dict) and _is_edere_command(e.get("command")))
+                ]
+                if len(kept) != len(entries):
+                    changed = True
+                if kept:
+                    hooks[event_name] = kept
+                else:
+                    del hooks[event_name]
+            if changed:
+                if not hooks:
+                    settings.pop("hooks", None)
+                if cursor and settings.get("version") == 1 and not hooks:
+                    settings.pop("version", None)
+                if not settings:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(
+                        json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+                    )
+                removed.append(str(path))
+
+    def _strip_nested(path: Path) -> None:
+        if not path.is_file():
+            return
+        settings = _load_json_dict(path)
+        if not settings:
+            return
+        hooks = settings.get("hooks")
+        if not isinstance(hooks, dict):
+            return
+        changed = False
+        for event_name in list(hooks.keys()):
+            groups = hooks.get(event_name)
+            if not isinstance(groups, list):
+                continue
+            new_groups: list = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    new_groups.append(group)
+                    continue
+                inner = group.get("hooks")
+                if not isinstance(inner, list):
+                    new_groups.append(group)
+                    continue
+                kept_inner = [
+                    h
+                    for h in inner
+                    if not (isinstance(h, dict) and _is_edere_command(h.get("command")))
+                ]
+                if len(kept_inner) != len(inner):
+                    changed = True
+                if kept_inner:
+                    group = dict(group)
+                    group["hooks"] = kept_inner
+                    new_groups.append(group)
+                elif inner:
+                    changed = True
+            if new_groups:
+                hooks[event_name] = new_groups
+            else:
+                del hooks[event_name]
+        if changed:
+            if not hooks:
+                settings.pop("hooks", None)
+            if not settings:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(
+                    json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+                )
+            removed.append(str(path))
+
+    _strip_nested(repo / ".claude" / "settings.json")
+    _strip_flat(repo / ".cursor" / "hooks.json", cursor=True)
+    _strip_nested(repo / ".codex" / "hooks.json")
+    _strip_flat(repo / ".windsurf" / "hooks.json")
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+        raw = Path(proc.stdout.strip())
+        hooks_dir = raw if raw.is_absolute() else (repo / raw)
+        hook_path = hooks_dir / "pre-commit"
+        if hook_path.is_file():
+            try:
+                existing = hook_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+            if MANAGED_START in existing and MANAGED_END in existing:
+                lines = existing.splitlines()
+                kept_lines: list[str] = []
+                inside = False
+                for ln in lines:
+                    stripped = ln.strip()
+                    if stripped == MANAGED_START:
+                        inside = True
+                        continue
+                    if stripped == MANAGED_END:
+                        inside = False
+                        continue
+                    if not inside:
+                        kept_lines.append(ln)
+                meaningful = [
+                    ln
+                    for ln in kept_lines
+                    if ln.strip()
+                    and not ln.strip().startswith("#!")
+                    and ln.strip() != "set -e"
+                ]
+                if meaningful:
+                    hook_path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+                else:
+                    hook_path.unlink(missing_ok=True)
+                removed.append(str(hook_path))
+            elif _is_edere_command(existing):
+                hook_path.unlink(missing_ok=True)
+                removed.append(str(hook_path))
+
+    return {"ok": True, "removed": removed}

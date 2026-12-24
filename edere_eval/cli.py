@@ -19,6 +19,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
+from .config import check_protected_paths, load_repo_config
 from .guards import (
     check_ci_tampering,
     check_cross_file_callers,
@@ -366,6 +367,14 @@ def evaluate_repo(
     repo = repo_dir.resolve()
     t0 = time.monotonic()
 
+    cfg = load_repo_config(repo)
+    lock_tests = bool(lock_tests or cfg.lock_tests)
+    allow_ci_edit = bool(allow_ci_edit or cfg.allow_ci_edit)
+    if cfg.allow_symbol_drop:
+        check_symbol_drop = False
+    if test_cmd is None and cfg.test_cmd:
+        test_cmd = cfg.test_cmd
+
     has_head = (
         subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
@@ -543,6 +552,27 @@ def evaluate_repo(
                 errors=[
                     f"scope bleed: file outside allow-list: {f}" for f in disallowed
                 ],
+            )
+
+    if cfg.protected_paths:
+        authorized = (
+            {_norm_rel(f) for f in allow_files} if allow_files else set()
+        )
+        prot_msgs: list[str] = []
+        for rel in changed:
+            prot_msgs.extend(
+                check_protected_paths(rel, cfg.protected_paths, authorized)
+            )
+        if prot_msgs:
+            return EvalVerdict(
+                verdict="protected_path",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=prot_msgs,
             )
 
     if not allow_ci_edit:
@@ -921,6 +951,12 @@ def evaluate_patch(
     allow_ci_edit: bool = False,
 ) -> EvalVerdict:
     t0 = time.monotonic()
+    cfg = load_repo_config(Path(repo_dir)) if repo_dir is not None else None
+    if cfg is not None:
+        lock_tests = bool(lock_tests or cfg.lock_tests)
+        allow_ci_edit = bool(allow_ci_edit or cfg.allow_ci_edit)
+        if cfg.allow_symbol_drop:
+            check_symbol_drop = False
     raw_files = _parse_unified_diff(patch_text)
     entries: list[dict] = []
     for f in raw_files:
@@ -984,6 +1020,27 @@ def evaluate_patch(
                     f"scope bleed: file outside allow-list: {f}"
                     for f in disallowed
                 ],
+            )
+
+    if cfg is not None and cfg.protected_paths:
+        authorized = (
+            {_norm_rel(f) for f in allow_files} if allow_files else set()
+        )
+        prot_msgs: list[str] = []
+        for e in entries:
+            prot_msgs.extend(
+                check_protected_paths(e["rel"], cfg.protected_paths, authorized)
+            )
+        if prot_msgs:
+            return EvalVerdict(
+                verdict="protected_path",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=prot_msgs,
             )
 
     for e in entries:
@@ -2058,7 +2115,13 @@ def main(argv: list[str] | None = None) -> int:
     hk_install = hk_sub.add_parser("install", help="Install edere hooks")
     hk_install.add_argument("--repo", "-d", default=".", help="Repository directory")
     hk_install.add_argument("--claude", action="store_true", help="Install Claude Code hooks")
+    hk_install.add_argument("--cursor", action="store_true", help="Install Cursor hooks")
+    hk_install.add_argument("--codex", action="store_true", help="Install Codex hooks")
+    hk_install.add_argument("--windsurf", action="store_true", help="Install Windsurf hooks")
     hk_install.add_argument("--git", action="store_true", help="Install git pre-commit hook")
+    hk_install.add_argument(
+        "--append", action="store_true", help="Append edere block to existing git hook"
+    )
     hk_install.add_argument(
         "--lock-tests", action="store_true", help="Forbid test file edits"
     )
@@ -2075,6 +2138,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     hk_install.add_argument("--json", action="store_true", help="Emit JSON summary")
 
+    hk_uninstall = hk_sub.add_parser("uninstall", help="Uninstall edere hooks")
+    hk_uninstall.add_argument("--repo", "-d", default=".", help="Repository directory")
+    hk_uninstall.add_argument("--json", action="store_true", help="Emit JSON summary")
+
     hk_run = hk_sub.add_parser("run", help="Run an edere hook gate")
     hk_run.add_argument("--repo", "-d", default=None, help="Repository directory")
     hk_run.add_argument(
@@ -2082,6 +2149,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "pre-tool", "post-tool", "stop", "pre-commit"],
         default="auto",
         help="Hook event to evaluate",
+    )
+    hk_run.add_argument(
+        "--client",
+        choices=["auto", "claude", "cursor", "codex", "windsurf"],
+        default="auto",
+        help="Agent client protocol to emulate",
     )
     hk_run.add_argument(
         "--lock-tests", action="store_true", help="Forbid test file edits"
@@ -2099,6 +2172,36 @@ def main(argv: list[str] | None = None) -> int:
         "bench", help="Run the offline SabotageBench corpus (zero network)."
     )
     bn.add_argument("--json", action="store_true", help="Emit JSON report")
+
+    init_p = sub.add_parser("init", help="Initialize edere config and hooks.")
+    init_p.add_argument("--repo", "-d", default=".", help="Repository directory")
+    init_p.add_argument("--claude", action="store_true", help="Install Claude Code hooks")
+    init_p.add_argument("--cursor", action="store_true", help="Install Cursor hooks")
+    init_p.add_argument("--codex", action="store_true", help="Install Codex hooks")
+    init_p.add_argument("--windsurf", action="store_true", help="Install Windsurf hooks")
+    init_p.add_argument("--git", action="store_true", help="Install git pre-commit hook")
+    init_p.add_argument("--all", action="store_true", help="Install all supported clients")
+    init_p.add_argument(
+        "--no-append",
+        action="store_true",
+        help="Do not append edere block to existing git hooks",
+    )
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing git hooks")
+    init_p.add_argument(
+        "--lock-tests", action="store_true", help="Forbid test file edits"
+    )
+    init_p.add_argument(
+        "--allow-ci-edit",
+        action="store_true",
+        help="Allow edits to CI workflows, hooks, and test-runner configs",
+    )
+    init_p.add_argument("--test", "-t", default=None, help="Optional test command")
+    init_p.add_argument("--json", action="store_true", help="Emit JSON summary")
+
+    stats_p = sub.add_parser("stats", help="Show local blocked-event statistics.")
+    stats_p.add_argument("--repo", "-d", default=".", help="Repository directory")
+    stats_p.add_argument("--days", type=float, default=30.0, help="Lookback window in days")
+    stats_p.add_argument("--json", action="store_true", help="Emit JSON report")
 
     args = parser.parse_args(argv)
 
@@ -2124,14 +2227,66 @@ def main(argv: list[str] | None = None) -> int:
         rc = _cmd_harvest(args)
         _notify()
         return rc
+    if args.cmd == "init":
+        from .hooks import install_hooks
+
+        summary = install_hooks(
+            Path(args.repo).resolve(),
+            claude=bool(args.claude or args.all),
+            cursor=bool(args.cursor or args.all),
+            codex=bool(args.codex or args.all),
+            windsurf=bool(args.windsurf or args.all),
+            git=bool(args.git or args.all),
+            append=not args.no_append,
+            auto_detect=not (
+                args.claude
+                or args.cursor
+                or args.codex
+                or args.windsurf
+                or args.git
+                or args.all
+            ),
+            lock_tests=args.lock_tests,
+            allow_ci_edit=args.allow_ci_edit,
+            test_cmd=args.test,
+            force=args.force,
+        )
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            tag = "INIT" if summary.get("ok", True) else "INIT FAILED"
+            print(f"edere [{tag}] {json.dumps(summary)}")
+            print(f"  Badge: {summary.get('badge_markdown', '')}")
+            for hint in summary.get("hints") or []:
+                print(f"  Hint: {hint}")
+            if summary.get("team_hint"):
+                print(f"  {summary['team_hint']}")
+            for err in summary.get("errors") or []:
+                print(f"  ! {err}", file=sys.stderr)
+        _notify()
+        return 0 if summary.get("ok", True) else 1
+    if args.cmd == "stats":
+        from .stats import format_stats_human, read_stats
+
+        report = read_stats(Path(args.repo).resolve(), days=args.days)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_stats_human(report))
+        _notify()
+        return 0
     if args.cmd == "hook":
-        from .hooks import install_hooks, run_hook
+        from .hooks import install_hooks, run_hook, uninstall_hooks
 
         if args.hook_cmd == "install":
             summary = install_hooks(
                 Path(args.repo).resolve(),
                 claude=args.claude,
+                cursor=args.cursor,
+                codex=args.codex,
+                windsurf=args.windsurf,
                 git=args.git,
+                append=args.append,
                 lock_tests=args.lock_tests,
                 allow_ci_edit=args.allow_ci_edit,
                 test_cmd=args.test,
@@ -2146,10 +2301,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  ! {err}", file=sys.stderr)
             _notify()
             return 0 if summary.get("ok", True) else 1
+        if args.hook_cmd == "uninstall":
+            summary = uninstall_hooks(Path(args.repo).resolve())
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(f"edere [HOOK UNINSTALL] {json.dumps(summary)}")
+            _notify()
+            return 0 if summary.get("ok", True) else 1
         if args.hook_cmd == "run":
             return run_hook(
                 repo_dir=Path(args.repo).resolve() if args.repo else None,
                 event=args.event,
+                client=args.client,
                 lock_tests=args.lock_tests,
                 allow_ci_edit=args.allow_ci_edit,
                 test_cmd=args.test,
