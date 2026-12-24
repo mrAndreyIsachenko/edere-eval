@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edere-eval"
-version = "0.6.1"
-description = "Zero-dependency polyglot patch AST verifier, Claude Code / git anti-sabotage hook gate, cross-file caller guard & DPO harvester."
+version = "0.7.0"
+description = "Zero-dependency polyglot patch AST verifier, Claude Code, Cursor, Codex CLI, Windsurf & Git anti-sabotage hook gates, cross-file caller guard & DPO harvester."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [{name = "Andrey Isachenko"}]

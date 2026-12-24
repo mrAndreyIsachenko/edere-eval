@@ -1,0 +1,7 @@
+- id: edere-check
+  name: Edere Silent Agent & AST Gate
+  description: Zero-dependency anti-sabotage AST, test-tampering, caller-signature, and CI-config gate.
+  entry: edere hook run --event pre-commit
+  language: python
+  pass_filenames: false
+  always_run: true

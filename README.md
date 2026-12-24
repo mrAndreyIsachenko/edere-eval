@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24945467.svg)](https://doi.org/10.5281/zenodo.24945467)
+[![agent gate: edere](https://img.shields.io/badge/agent_gate-edere-2ea44f)](https://github.com/mrAndreyIsachenko/edere-eval)
 
 <p align="center">
   <img src="./assets/edere-square.svg" alt="edere-eval Sator Square terminal session" width="100%">
@@ -55,7 +56,41 @@ edere bench --json
 
 ---
 
-## Deterministic Gates (`v0.6.1`)
+## 5-Second Onboarding (`edere init`)
+
+```bash
+uvx --from edere-eval edere init
+```
+
+`edere init` auto-configures anti-sabotage gates for **Claude Code** (`.claude/settings.json`), **Cursor** (`.cursor/hooks.json`), **OpenAI Codex CLI** (`.codex/hooks.json`), **Windsurf** (`.windsurf/hooks.json`), and safe **Git / Husky `pre-commit`** chaining (existing hooks are chained, never clobbered). Commit the generated config to `main` once and the entire team is protected on `git pull`.
+
+### Portable pre-commit hook
+
+```yaml
+repos:
+  - repo: https://github.com/mrAndreyIsachenko/edere-eval
+    rev: v0.7.0
+    hooks:
+      - id: edere-check
+```
+
+### Team policy: `.edere.toml` / `[tool.edere]`
+
+```toml
+[tool.edere]
+protected_paths = ["migrations/**", "openapi.yaml", "prisma/schema.prisma"]
+lock_tests = true
+```
+
+Check your offline block history (100% local at `<git-common-dir>/edere/blocked.jsonl`, zero telemetry):
+
+```bash
+edere stats
+```
+
+---
+
+## Deterministic Gates (`v0.7.0`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |

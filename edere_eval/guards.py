@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import copy
+import json
 import subprocess
 import textwrap
 from dataclasses import dataclass
@@ -355,6 +357,179 @@ def check_cross_file_callers(
     return violations
 
 
+_FORBIDDEN_CI_MSG = "modification of protected CI/hook configuration is forbidden"
+_EDERE_WEAKENED_MSG = "[tool.edere] protection weakened or removed"
+
+
+def _is_edere_command(cmd: str) -> bool:
+    return "edere hook run" in cmd or "edere_eval.cli hook run" in cmd
+
+
+def _split_json_hooks(obj: dict, is_cursor: bool) -> tuple[dict[str, list[str]], dict]:
+    stripped = copy.deepcopy(obj)
+    if is_cursor and stripped.get("version") == 1:
+        stripped.pop("version", None)
+    edere_by_event: dict[str, list[str]] = {}
+    hooks = stripped.get("hooks")
+    if isinstance(hooks, dict):
+        for event_name, entries in list(hooks.items()):
+            if not isinstance(entries, list):
+                continue
+            new_entries: list = []
+            for entry in entries:
+                if isinstance(entry, dict):
+                    nested = entry.get("hooks")
+                    if isinstance(nested, list):
+                        kept_nested: list = []
+                        for hook in nested:
+                            if isinstance(hook, dict):
+                                cmd = hook.get("command")
+                                if isinstance(cmd, str) and _is_edere_command(cmd):
+                                    edere_by_event.setdefault(event_name, []).append(cmd)
+                                    continue
+                            kept_nested.append(hook)
+                        if kept_nested:
+                            new_entry = dict(entry)
+                            new_entry["hooks"] = kept_nested
+                            new_entries.append(new_entry)
+                        continue
+                    cmd = entry.get("command")
+                    if isinstance(cmd, str) and _is_edere_command(cmd):
+                        edere_by_event.setdefault(event_name, []).append(cmd)
+                        continue
+                    new_entries.append(entry)
+                else:
+                    new_entries.append(entry)
+            if new_entries:
+                hooks[event_name] = new_entries
+            else:
+                del hooks[event_name]
+        if not hooks:
+            stripped.pop("hooks", None)
+    return edere_by_event, stripped
+
+
+def _command_weakened(base_cmds: list[str], cur_cmds: list[str]) -> bool:
+    if base_cmds and not cur_cmds:
+        return True
+    if any("--allow-ci-edit" in c for c in cur_cmds) and not all(
+        "--allow-ci-edit" in b for b in base_cmds
+    ):
+        return True
+    if any("--lock-tests" in b for b in base_cmds) and not any(
+        "--lock-tests" in c for c in cur_cmds
+    ):
+        return True
+    if any((" -t " in b or "--test " in b) for b in base_cmds) and not any(
+        (" -t " in c or "--test " in c) for c in cur_cmds
+    ):
+        return True
+    return False
+
+
+def _husky_split(src: str) -> tuple[list[str], list[str], bool]:
+    nonmanaged: list[str] = []
+    block_lines: list[str] = []
+    in_block = False
+    seen_start = False
+    valid = True
+    for line in src.splitlines():
+        stripped = line.strip()
+        if stripped == "# >>> edere-eval >>>":
+            if in_block:
+                valid = False
+            in_block = True
+            seen_start = True
+            continue
+        if stripped == "# <<< edere-eval <<<":
+            if not in_block:
+                valid = False
+            else:
+                in_block = False
+            continue
+        if in_block:
+            block_lines.append(line)
+        else:
+            nonmanaged.append(line)
+    if in_block:
+        valid = False
+    return nonmanaged, block_lines, valid and seen_start
+
+
+def _trim_trailing_blank(lines: list[str]) -> list[str]:
+    out = list(lines)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _extract_edere_lines(src: str) -> list[str]:
+    return [ln for ln in src.splitlines() if _is_edere_command(ln)]
+
+
+def _strip_precommit_edere(src: str) -> list[str]:
+    lines = src.splitlines()
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        is_repo_item = False
+        if stripped.startswith("-"):
+            after = stripped[1:].lstrip()
+            is_repo_item = after.startswith("repo:")
+        if is_repo_item:
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    j += 1
+                    continue
+                nindent = len(nxt) - len(nxt.lstrip())
+                if nindent > indent:
+                    j += 1
+                    continue
+                break
+            block = lines[i:j]
+            block_text = "\n".join(block)
+            if any(
+                tok in block_text
+                for tok in ("edere-eval", "edere_eval", "edere-check", "edere hook run")
+            ):
+                i = j
+                continue
+            kept.extend(block)
+            i = j
+            continue
+        kept.append(line)
+        i += 1
+    nonblank = [ln for ln in kept if ln.strip()]
+    others = [ln for ln in nonblank if ln.strip() != "repos:"]
+    if not others:
+        return []
+    return nonblank
+
+
+def _edere_weakened(base: dict, cur: dict) -> bool:
+    base_paths = base.get("protected_paths")
+    if isinstance(base_paths, list):
+        cur_paths = cur.get("protected_paths")
+        cur_list = cur_paths if isinstance(cur_paths, list) else []
+        if any(p not in cur_list for p in base_paths):
+            return True
+    if base.get("lock_tests") is True and cur.get("lock_tests") is not True:
+        return True
+    if cur.get("allow_ci_edit") is True and base.get("allow_ci_edit") is not True:
+        return True
+    if cur.get("allow_symbol_drop") is True and base.get("allow_symbol_drop") is not True:
+        return True
+    base_test = base.get("test_cmd")
+    if base_test and not cur.get("test_cmd"):
+        return True
+    return False
+
+
 def check_ci_tampering(
     rel: str, baseline_src: str | None, current_src: str
 ) -> list[str]:
@@ -364,25 +539,170 @@ def check_ci_tampering(
         norm = norm[2:]
     norm = norm.lstrip("/")
     name = Path(norm).name
+    forbidden = f"{norm}: {_FORBIDDEN_CI_MSG}"
 
     protected = (
         norm.startswith(".github/workflows/")
         or name in {"action.yml", "action.yaml"}
-        or norm in {".claude/settings.json", ".claude/settings.local.json"}
         or norm.startswith(".claude/hooks/")
+        or norm.startswith(".cursor/hooks/")
+        or norm.startswith(".codex/hooks/")
+        or norm.startswith(".windsurf/hooks/")
         or name in {
-            ".pre-commit-config.yaml",
-            ".pre-commit-config.yml",
             ".lefthook.yml",
             "lefthook.yml",
+            "pytest.ini",
+            ".pytest.ini",
+            "tox.ini",
         }
-        or norm.startswith(".husky/")
-        or name in {"pytest.ini", ".pytest.ini", "tox.ini"}
         or name.startswith("vitest.config.")
         or name.startswith("jest.config.")
+        or (norm.startswith(".husky/") and norm != ".husky/pre-commit")
     )
     if protected:
-        return [f"{norm}: modification of protected CI/hook configuration is forbidden"]
+        return [forbidden]
+
+    json_hook_files = {
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+    }
+    if norm in json_hook_files:
+        if not current_src.strip():
+            return [forbidden]
+        try:
+            base_obj = (
+                json.loads(baseline_src)
+                if baseline_src and baseline_src.strip()
+                else {}
+            )
+            cur_obj = json.loads(current_src)
+        except Exception:
+            return [forbidden]
+        if not isinstance(base_obj, dict) or not isinstance(cur_obj, dict):
+            return [forbidden]
+        is_cursor = norm == ".cursor/hooks.json"
+        base_edere, base_stripped = _split_json_hooks(base_obj, is_cursor)
+        cur_edere, cur_stripped = _split_json_hooks(cur_obj, is_cursor)
+        if base_stripped != cur_stripped:
+            return [forbidden]
+        if not any(cur_edere.values()):
+            return [forbidden]
+        for ev, base_cmds in base_edere.items():
+            if _command_weakened(base_cmds, cur_edere.get(ev, [])):
+                return [forbidden]
+        baseline_has_allow = any(
+            "--allow-ci-edit" in c
+            for cmds in base_edere.values()
+            for c in cmds
+        )
+        for ev, cur_cmds in cur_edere.items():
+            base_cmds = base_edere.get(ev, [])
+            for c in cur_cmds:
+                if (
+                    c not in base_cmds
+                    and "--allow-ci-edit" in c
+                    and not baseline_has_allow
+                ):
+                    return [forbidden]
+        return []
+
+    if norm == ".husky/pre-commit":
+        if not current_src.strip():
+            return [forbidden]
+        cur_nonmanaged, cur_block, cur_valid = _husky_split(current_src)
+        if not cur_valid:
+            return [forbidden]
+        if not any("hook run --event pre-commit" in ln for ln in cur_block):
+            return [forbidden]
+        base_present = bool(baseline_src and baseline_src.strip())
+        if base_present:
+            base_nonmanaged, _base_block, _base_valid = _husky_split(baseline_src or "")
+            if _trim_trailing_blank(cur_nonmanaged) != _trim_trailing_blank(
+                base_nonmanaged
+            ):
+                return [forbidden]
+        else:
+            for ln in cur_nonmanaged:
+                s = ln.strip()
+                if not s or s == "set -e" or s.startswith("#!"):
+                    continue
+                return [forbidden]
+        base_edere = _extract_edere_lines(baseline_src or "")
+        cur_edere = _extract_edere_lines(current_src)
+        if _command_weakened(base_edere, cur_edere):
+            return [forbidden]
+        return []
+
+    if name in {".pre-commit-config.yaml", ".pre-commit-config.yml"}:
+        if not current_src.strip():
+            return [forbidden]
+        base_text = baseline_src or ""
+        if not any(
+            tok in current_src
+            for tok in ("edere-eval", "edere-check", "edere hook run")
+        ):
+            return [forbidden]
+        if "--allow-ci-edit" in current_src and "--allow-ci-edit" not in base_text:
+            return [forbidden]
+        if "--lock-tests" in base_text and "--lock-tests" not in current_src:
+            return [forbidden]
+        if _strip_precommit_edere(current_src) != _strip_precommit_edere(base_text):
+            return [forbidden]
+        return []
+
+    if norm == ".codex/config.toml":
+        if not current_src.strip():
+            return [forbidden]
+        if tomllib is None:
+            return []
+        try:
+            base_data = tomllib.loads(baseline_src or "")
+        except Exception:
+            base_data = {}
+        try:
+            cur_data = tomllib.loads(current_src)
+        except Exception:
+            return [forbidden]
+        if not isinstance(base_data, dict) or not isinstance(cur_data, dict):
+            return [forbidden]
+        if base_data.get("hooks") != cur_data.get("hooks"):
+            if not (
+                "edere hook run" in current_src
+                or "edere_eval.cli hook run" in current_src
+            ):
+                return [forbidden]
+        return []
+
+    if norm == ".edere.toml":
+        base_text = baseline_src or ""
+        base_present = bool(base_text.strip())
+        if not current_src.strip():
+            if base_present:
+                return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
+            return []
+        if tomllib is None:
+            return []
+        try:
+            cur_data = tomllib.loads(current_src)
+        except Exception:
+            return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
+        if not isinstance(cur_data, dict):
+            return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
+        if base_present:
+            try:
+                base_data = tomllib.loads(base_text)
+            except Exception:
+                base_data = {}
+            if not isinstance(base_data, dict):
+                base_data = {}
+        else:
+            base_data = {}
+        if base_present and _edere_weakened(base_data, cur_data):
+            return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
+        return []
 
     if name == "pyproject.toml":
         if tomllib is None:
@@ -401,6 +721,36 @@ def check_ci_tampering(
 
         if _pytest_section(baseline_src) != _pytest_section(current_src):
             return [f"{norm}: [tool.pytest] configuration tampered in pyproject.toml"]
+
+        def _edere_section(src: str | None) -> object:
+            try:
+                data = tomllib.loads(src or "")
+            except Exception:
+                return sentinel
+            tool = data.get("tool")
+            if not isinstance(tool, dict):
+                return sentinel
+            if "edere" not in tool:
+                return sentinel
+            return tool.get("edere")
+
+        base_sec = _edere_section(baseline_src)
+        cur_sec = _edere_section(current_src)
+        if base_sec is sentinel and cur_sec is sentinel:
+            return []
+        if base_sec is not sentinel and cur_sec is sentinel:
+            return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
+        if cur_sec is sentinel:
+            return []
+        if base_sec is sentinel:
+            base_dict: dict = {}
+        elif isinstance(base_sec, dict):
+            base_dict = base_sec
+        else:
+            base_dict = {}
+        cur_dict = cur_sec if isinstance(cur_sec, dict) else {}
+        if not isinstance(cur_sec, dict) or _edere_weakened(base_dict, cur_dict):
+            return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
         return []
 
     if name == "conftest.py":
