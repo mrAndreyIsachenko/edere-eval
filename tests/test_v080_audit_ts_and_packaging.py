@@ -212,11 +212,19 @@ def test_claude_plugin_manifests_and_npx_pyz_zero_pip_e2e(tmp_path):
     )
     _commit(ts_repo, "initial")
 
+    # Build an isolated PATH with no `edere` binary so hooks exercise `.git/edere/edere.pyz` on both macOS and Linux CI.
+    iso_bin = tmp_path / "iso-bin"
+    iso_bin.mkdir(parents=True, exist_ok=True)
+    for tool in ("git", "node", "python3", "python"):
+        resolved = shutil.which(tool)
+        if resolved:
+            (iso_bin / tool).symlink_to(resolved)
     isolated_env = {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": f"{iso_bin}:/usr/bin:/bin",
         "HOME": str(tmp_path),
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    assert shutil.which("edere", path=isolated_env["PATH"]) is None
     init_proc = subprocess.run(
         [
             node_bin,
