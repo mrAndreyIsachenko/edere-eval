@@ -29,11 +29,15 @@ def build_pyz(output_path: Path | None = None) -> Path:
             if artifact.exists():
                 shutil.copy2(artifact, staging / name)
 
+        (staging / "__main__.py").write_text(
+            "import sys\nfrom edere_eval.cli import main\nsys.exit(main())\n",
+            encoding="utf-8",
+        )
+
         zipapp.create_archive(
             staging,
             target=target,
             interpreter="/usr/bin/env python3",
-            main="edere_eval.cli:main",
             compressed=True,
         )
 
