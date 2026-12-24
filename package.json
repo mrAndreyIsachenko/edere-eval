@@ -10,11 +10,14 @@
   "files": [
     "bin/edere.js",
     "bin/edere.pyz",
+    "edere_eval/*.py",
+    "scripts/build_pyz.py",
     "LICENSE",
     "NOTICE",
     "README.md"
   ],
   "scripts": {
+    "prepare": "python3 scripts/build_pyz.py",
     "prepack": "python3 scripts/build_pyz.py",
     "build:pyz": "python3 scripts/build_pyz.py"
   },
