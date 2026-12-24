@@ -1,7 +1,8 @@
-# edere-eval — Deterministic Patch Verifier, Agent Output Grader & DPO Harvester
+# edere-eval — Zero-Dep Anti-Sabotage AST & Hook Gate for Coding Agents
 
 [![CI](https://github.com/mrAndreyIsachenko/edere-eval/actions/workflows/ci.yml/badge.svg)](https://github.com/mrAndreyIsachenko/edere-eval/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/edere-eval.svg)](https://pypi.org/project/edere-eval/)
+[![npm](https://img.shields.io/npm/v/edere-eval.svg)](https://www.npmjs.com/package/edere-eval)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
@@ -20,7 +21,7 @@ Autonomous coding agents optimize for a "green exit code" by running `git commit
 
 ```bash
 # Node / TypeScript / Go / Rust repos (no uv or pip required — uses system python3)
-npx github:mrAndreyIsachenko/edere-eval init
+npx edere-eval init
 
 # Python / uvx
 uvx --from edere-eval edere init

@@ -21,9 +21,10 @@
     "prepack": "python3 scripts/build_pyz.py",
     "build:pyz": "python3 scripts/build_pyz.py"
   },
+  "homepage": "https://tenet-lab.org/edere.html",
   "repository": {
     "type": "git",
-    "url": "https://github.com/mrAndreyIsachenko/edere-eval.git"
+    "url": "git+https://github.com/mrAndreyIsachenko/edere-eval.git"
   },
   "keywords": [
     "claude-code",
