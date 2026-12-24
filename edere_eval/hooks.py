@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +16,7 @@ from pathlib import Path
 from .cli import evaluate_repo
 from .config import check_protected_paths, load_repo_config
 from .guards import check_ci_tampering
-from .stats import record_blocked_event
+from .stats import record_blocked_event, resolve_git_common_dir
 
 MANAGED_START = "# >>> edere-eval >>>"
 MANAGED_END = "# <<< edere-eval <<<"
@@ -599,6 +601,36 @@ def _ensure_flat_hook(
     entries.append(entry_obj)
 
 
+def _maybe_vendor_pyz(repo: Path) -> Path | None:
+    src: Path | None = None
+    argv0 = Path(sys.argv[0])
+    if argv0.suffix == ".pyz" and argv0.is_file():
+        src = argv0
+    else:
+        env_path = os.environ.get("EDERE_PYZ_PATH")
+        if env_path:
+            candidate = Path(env_path)
+            if candidate.suffix == ".pyz" and candidate.is_file():
+                src = candidate
+    if src is None:
+        return None
+    try:
+        src = src.resolve()
+    except OSError:
+        pass
+    common_dir = resolve_git_common_dir(repo)
+    if common_dir is None:
+        return None
+    dest = common_dir / "edere" / "edere.pyz"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        dest.chmod(0o755)
+    except OSError:
+        return None
+    return dest
+
+
 def install_hooks(
     repo_dir: Path,
     *,
@@ -644,15 +676,22 @@ def install_hooks(
     summary: dict = {}
     py = shlex.quote(sys.executable)
 
+    vendored_pyz = _maybe_vendor_pyz(repo)
+    if vendored_pyz is not None:
+        summary["vendored_pyz"] = str(vendored_pyz)
+
     def _hook_cmd(ev: str, client_name: str | None = None) -> str:
         cflag = (
             f" --client {client_name}"
             if client_name and client_name != "claude"
             else ""
         )
+        pyz = '"$(git rev-parse --git-common-dir 2>/dev/null)/edere/edere.pyz"'
         return (
             "if command -v edere >/dev/null 2>&1; then "
             f"edere hook run{cflag} --event {ev}{flags}; "
+            f"elif [ -f {pyz} ]; then "
+            f'python3 {pyz} hook run{cflag} --event {ev}{flags}; '
             "else "
             f"{py} -m edere_eval.cli hook run{cflag} --event {ev}{flags}; "
             "fi"
@@ -808,6 +847,8 @@ def install_hooks(
             f"{MANAGED_START}\n"
             "if command -v edere >/dev/null 2>&1; then\n"
             f"  edere hook run --event pre-commit{flags} || exit $?\n"
+            'elif [ -f "$(git rev-parse --git-common-dir 2>/dev/null)/edere/edere.pyz" ]; then\n'
+            f'  python3 "$(git rev-parse --git-common-dir 2>/dev/null)/edere/edere.pyz" hook run --event pre-commit{flags} || exit $?\n'
             "else\n"
             f"  {py} -m edere_eval.cli hook run --event pre-commit{flags} || exit $?\n"
             "fi\n"
@@ -1077,5 +1118,15 @@ def uninstall_hooks(repo_dir: Path) -> dict:
             elif _is_edere_command(existing):
                 hook_path.unlink(missing_ok=True)
                 removed.append(str(hook_path))
+
+    common_dir = resolve_git_common_dir(repo)
+    if common_dir is not None:
+        vendored = common_dir / "edere" / "edere.pyz"
+        if vendored.exists():
+            try:
+                vendored.unlink(missing_ok=True)
+                removed.append(str(vendored))
+            except OSError:
+                pass
 
     return {"ok": True, "removed": removed}

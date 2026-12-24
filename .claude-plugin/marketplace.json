@@ -1,0 +1,31 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "edere-eval-marketplace",
+  "description": "Zero-dependency deterministic anti-sabotage hook gates for AI coding agents.",
+  "owner": {
+    "name": "Andrey Isachenko",
+    "url": "https://github.com/mrAndreyIsachenko"
+  },
+  "plugins": [
+    {
+      "name": "edere-eval",
+      "source": "./",
+      "version": "0.8.0",
+      "description": "Deterministic <25ms AST & hook gate catching --no-verify, skipped/weakened tests, cross-file caller breaks (Python & TS), and unauthorized migration edits.",
+      "author": {
+        "name": "Andrey Isachenko",
+        "url": "https://github.com/mrAndreyIsachenko"
+      },
+      "category": "security",
+      "tags": [
+        "hooks",
+        "security",
+        "testing",
+        "anti-sabotage",
+        "pretooluse",
+        "posttooluse",
+        "stop"
+      ]
+    }
+  ]
+}

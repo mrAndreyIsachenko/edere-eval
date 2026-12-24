@@ -1,0 +1,22 @@
+{
+  "name": "edere-eval",
+  "version": "0.8.0",
+  "description": "Zero-dependency <25ms anti-sabotage hook gate for Claude Code: blocks --no-verify, skipped/deleted test assertions, broken cross-file callers (Python & TypeScript), and protected migration edits.",
+  "author": {
+    "name": "Andrey Isachenko",
+    "url": "https://github.com/mrAndreyIsachenko"
+  },
+  "homepage": "https://github.com/mrAndreyIsachenko/edere-eval",
+  "repository": "https://github.com/mrAndreyIsachenko/edere-eval",
+  "license": "Apache-2.0",
+  "keywords": [
+    "claude-code",
+    "hooks",
+    "anti-sabotage",
+    "testing",
+    "ast",
+    "security",
+    "pretooluse",
+    "stop"
+  ]
+}
