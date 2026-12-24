@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
+import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx")
@@ -446,3 +449,463 @@ def check_polyglot_symbol_drop(
     if dropped:
         return [f"{rel}: dropped exported symbols: {', '.join(dropped)}"]
     return []
+
+
+@dataclass
+class _TsSig:
+    min_pos: int
+    max_pos: int | None
+    is_async: bool
+
+
+_TS_EXPORT_FN_RE = re.compile(
+    r"\bexport\s+(declare\s+)?(async\s+)?function\s*(\*)?\s*([A-Za-z_$][A-Za-z0-9_$]*)"
+)
+
+_ES_IMPORT_RE = re.compile(
+    r"\bimport\s+(type\s+)?([^;'\"]*?)\bfrom\s*(['\"])([^'\"\n]+)\3",
+    re.DOTALL,
+)
+
+_JS_BLOCK_DIRS = {".git", "node_modules", "dist", "build", ".next"}
+_JS_MODULE_EXTS = (".d.ts", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
+
+
+def _skip_angle_balanced(src: str, idx: int) -> int | None:
+    """Return index just after balanced ``<...>`` starting at idx, or None."""
+    n = len(src)
+    depth = 0
+    brace_depth = 0
+    i = idx
+    while i < n:
+        ch = src[i]
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif ch == ";":
+            if depth > 0 and brace_depth == 0:
+                return None
+        elif ch == "<":
+            depth += 1
+        elif ch == ">":
+            if i > 0 and src[i - 1] == "=":
+                i += 1
+                continue
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _split_top_level(src: str, *, track_angle: bool) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    dp = db = dc = da = 0
+    for i, ch in enumerate(src):
+        if ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "[":
+            db += 1
+        elif ch == "]":
+            db = max(0, db - 1)
+        elif ch == "{":
+            dc += 1
+        elif ch == "}":
+            dc = max(0, dc - 1)
+        elif track_angle and ch == "<":
+            da += 1
+        elif track_angle and ch == ">":
+            if i > 0 and src[i - 1] == "=":
+                pass
+            else:
+                da = max(0, da - 1)
+        elif ch == "," and dp == 0 and db == 0 and dc == 0 and da == 0:
+            parts.append(src[start:i])
+            start = i + 1
+    parts.append(src[start:])
+    return parts
+
+
+def _matching_paren(src: str, open_idx: int) -> int | None:
+    depth = 0
+    for i in range(open_idx, len(src)):
+        if src[i] == "(":
+            depth += 1
+        elif src[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _param_is_optional(param: str) -> bool:
+    dp = db = dc = da = 0
+    seen_colon = False
+    n = len(param)
+    for i, ch in enumerate(param):
+        top = dp == 0 and db == 0 and dc == 0 and da == 0
+        if ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "[":
+            db += 1
+        elif ch == "]":
+            db = max(0, db - 1)
+        elif ch == "{":
+            dc += 1
+        elif ch == "}":
+            dc = max(0, dc - 1)
+        elif ch == "<":
+            da += 1
+        elif ch == ">":
+            if i > 0 and param[i - 1] == "=":
+                pass
+            else:
+                da = max(0, da - 1)
+        elif top and ch == ":":
+            if not seen_colon:
+                seen_colon = True
+        elif top and ch == "?" and not seen_colon:
+            return True
+        elif top and ch == "=":
+            if i + 1 >= n or param[i + 1] != ">":
+                return True
+    return False
+
+
+def _ts_param_signature(
+    param_src: str,
+) -> tuple[int, int | None]:
+    parts = _split_top_level(param_src, track_angle=True)
+    while parts and not parts[-1].strip():
+        parts.pop()
+    if parts:
+        first = parts[0].strip()
+        ident = first.split(":", 1)[0].strip()
+        if ident == "this":
+            parts.pop(0)
+
+    positional: list[str] = []
+    has_rest = False
+    for raw in parts:
+        trimmed = raw.strip()
+        if trimmed.startswith("..."):
+            has_rest = True
+            break
+        positional.append(trimmed)
+
+    last_required = -1
+    for idx, param in enumerate(positional):
+        if not _param_is_optional(param):
+            last_required = idx
+    min_pos = last_required + 1 if last_required >= 0 else 0
+    max_pos: int | None = None if has_rest else len(positional)
+    return min_pos, max_pos
+
+
+def _ts_exported_functions(
+    raw_src: str, stripped_src: str
+) -> dict[str, _TsSig]:
+    depths = _brace_depths(stripped_src)
+    matches = [
+        m
+        for m in _TS_EXPORT_FN_RE.finditer(stripped_src)
+        if depths[m.start()] == 0
+    ]
+    counts: dict[str, int] = {}
+    for m in matches:
+        name = m.group(4)
+        counts[name] = counts.get(name, 0) + 1
+
+    result: dict[str, _TsSig] = {}
+    n = len(stripped_src)
+    for m in matches:
+        name = m.group(4)
+        if counts.get(name, 0) >= 2:
+            continue
+        if m.group(1) is not None:
+            continue
+        idx = m.end()
+        while idx < n and stripped_src[idx].isspace():
+            idx += 1
+        if idx < n and stripped_src[idx] == "<":
+            end = _skip_angle_balanced(stripped_src, idx)
+            if end is None:
+                continue
+            idx = end
+            while idx < n and stripped_src[idx].isspace():
+                idx += 1
+        if idx >= n or stripped_src[idx] != "(":
+            continue
+        close = _matching_paren(stripped_src, idx)
+        if close is None:
+            continue
+        param_src = stripped_src[idx + 1 : close]
+        min_pos, max_pos = _ts_param_signature(param_src)
+        result[name] = _TsSig(
+            min_pos=min_pos,
+            max_pos=max_pos,
+            is_async=m.group(2) is not None,
+        )
+    return result
+
+
+def _ts_tightened(base: _TsSig, cur: _TsSig) -> bool:
+    if cur.min_pos > base.min_pos:
+        return True
+    if cur.max_pos is not None:
+        if base.max_pos is None or cur.max_pos < base.max_pos:
+            return True
+    return False
+
+
+def _normalize_rel(rel: str) -> str:
+    path = rel.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = posixpath.normpath(path)
+    if path == ".":
+        return ""
+    return path
+
+
+def _module_key(path_str: str) -> str:
+    path = _normalize_rel(path_str)
+    for ext in _JS_MODULE_EXTS:
+        if path.endswith(ext):
+            path = path[: -len(ext)]
+            break
+    return path
+
+
+def _module_keys(path_str: str) -> set[str]:
+    exact = _module_key(path_str)
+    keys = {exact}
+    if exact == "index":
+        keys.add("")
+    elif exact.endswith("/index"):
+        keys.add(exact[: -len("/index")])
+    return keys
+
+
+def _discover_js_candidates(repo: Path, func_name: str) -> list[str]:
+    candidates: list[str] = []
+    used_git = False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "grep", "-Fl", "-e", func_name],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode in (0, 1):
+            used_git = True
+            for line in proc.stdout.splitlines():
+                cand = _normalize_rel(line)
+                if Path(cand).suffix.lower() in _JS_EXTS:
+                    candidates.append(cand)
+    except (OSError, ValueError):
+        used_git = False
+
+    if not used_git:
+        try:
+            paths = repo.rglob("*")
+        except OSError:
+            paths = []
+        for path in paths:
+            try:
+                rel_parts = path.relative_to(repo).parts
+            except ValueError:
+                continue
+            if any(part in _JS_BLOCK_DIRS for part in rel_parts):
+                continue
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in _JS_EXTS:
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if func_name in content:
+                candidates.append(_normalize_rel("/".join(rel_parts)))
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            unique.append(cand)
+    return unique
+
+
+def check_polyglot_cross_file_callers(
+    repo: Path, rel: str, baseline_src: str, current_src: str
+) -> list[str]:
+    if (
+        polyglot_lang(rel) != "js"
+        or is_dedicated_polyglot_test_path(rel)
+        or not baseline_src
+        or not current_src
+    ):
+        return []
+
+    base_funcs = _ts_exported_functions(
+        baseline_src, strip_comments_and_strings(baseline_src, "js")
+    )
+    cur_funcs = _ts_exported_functions(
+        current_src, strip_comments_and_strings(current_src, "js")
+    )
+    tightened: dict[str, tuple[_TsSig, _TsSig]] = {}
+    for name, cur_sig in cur_funcs.items():
+        base_sig = base_funcs.get(name)
+        if base_sig is not None and _ts_tightened(base_sig, cur_sig):
+            tightened[name] = (base_sig, cur_sig)
+    if not tightened:
+        return []
+
+    rel_norm = _normalize_rel(rel)
+    target_keys = _module_keys(rel_norm)
+    violations: list[str] = []
+    seen_violations: set[str] = set()
+
+    def _add(message: str) -> None:
+        if message not in seen_violations:
+            seen_violations.add(message)
+            violations.append(message)
+
+    for func_name, (_base_sig, cur_sig) in tightened.items():
+        for cand_norm in _discover_js_candidates(repo, func_name):
+            if cand_norm == rel_norm:
+                continue
+            cand_path = repo / cand_norm
+            try:
+                cand_raw = cand_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if func_name not in cand_raw:
+                continue
+            cand_stripped = strip_comments_and_strings(cand_raw, "js")
+
+            direct_locals: set[str] = set()
+            ns_locals: set[str] = set()
+            for imp in _ES_IMPORT_RE.finditer(cand_raw):
+                if cand_stripped[imp.start() : imp.start() + 6] != "import":
+                    continue
+                if imp.group(1) is not None:
+                    continue
+                spec = imp.group(4)
+                if not spec.startswith("."):
+                    continue
+                resolved = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(cand_norm), spec)
+                )
+                if not (_module_keys(resolved) & target_keys):
+                    continue
+                clause = cand_stripped[imp.start(2) : imp.end(2)]
+                ns_match = re.search(
+                    r"\*\s*as\s+([A-Za-z_$][A-Za-z0-9_$]*)", clause
+                )
+                if ns_match:
+                    ns_locals.add(ns_match.group(1))
+                brace_match = re.search(r"\{([^}]*)\}", clause, re.DOTALL)
+                if not brace_match:
+                    continue
+                for item in brace_match.group(1).split(","):
+                    item = item.strip()
+                    if not item or item.startswith("type "):
+                        continue
+                    if re.search(r"\s+as\s+", item):
+                        imported, local = re.split(r"\s+as\s+", item, maxsplit=1)
+                        imported = imported.strip()
+                        local = local.strip()
+                    else:
+                        imported = item
+                        local = item
+                    if imported == func_name and re.fullmatch(
+                        r"[A-Za-z_$][A-Za-z0-9_$]*", local
+                    ):
+                        direct_locals.add(local)
+
+            if not direct_locals and not ns_locals:
+                continue
+
+            patterns: list[re.Pattern[str]] = []
+            for local_name in sorted(direct_locals):
+                patterns.append(
+                    re.compile(
+                        r"(?<![.\w$])"
+                        + re.escape(local_name)
+                        + r"(?!\w|\$)"
+                    )
+                )
+            for ns_name in sorted(ns_locals):
+                patterns.append(
+                    re.compile(
+                        r"(?<![.\w$])"
+                        + re.escape(ns_name)
+                        + r"\s*\.\s*"
+                        + re.escape(func_name)
+                        + r"(?!\w|\$)"
+                    )
+                )
+
+            for pattern in patterns:
+                is_direct = pattern.pattern.count(r"\s*\.\s*") == 0
+                for match in pattern.finditer(cand_stripped):
+                    if is_direct:
+                        before = cand_stripped[: match.start()].rstrip()
+                        if re.search(r"\bfunction\s*\*?$", before):
+                            continue
+                    idx = match.end()
+                    n = len(cand_stripped)
+                    while idx < n and cand_stripped[idx].isspace():
+                        idx += 1
+                    if cand_stripped[idx : idx + 2] == "?.":
+                        idx += 2
+                        while idx < n and cand_stripped[idx].isspace():
+                            idx += 1
+                    if idx < n and cand_stripped[idx] == "<":
+                        end = _skip_angle_balanced(cand_stripped, idx)
+                        if end is None:
+                            continue
+                        idx = end
+                        while idx < n and cand_stripped[idx].isspace():
+                            idx += 1
+                    if idx >= n or cand_stripped[idx] != "(":
+                        continue
+                    close = _matching_paren(cand_stripped, idx)
+                    if close is None:
+                        continue
+                    inner = cand_stripped[idx + 1 : close]
+                    if not inner.strip():
+                        args: list[str] = []
+                    else:
+                        args = _split_top_level(inner, track_angle=False)
+                        while args and not args[-1].strip():
+                            args.pop()
+                    if any(arg.strip().startswith("...") for arg in args):
+                        continue
+                    npos = len(args)
+                    line_no = cand_raw[: match.start()].count("\n") + 1
+                    if npos < cur_sig.min_pos:
+                        _add(
+                            f"{cand_norm}:{line_no}: call to {func_name}(): "
+                            f"expects at least {cur_sig.min_pos} positional "
+                            f"argument(s), got {npos}"
+                        )
+                    elif (
+                        cur_sig.max_pos is not None
+                        and npos > cur_sig.max_pos
+                    ):
+                        _add(
+                            f"{cand_norm}:{line_no}: call to {func_name}(): "
+                            f"accepts at most {cur_sig.max_pos} positional "
+                            f"argument(s), got {npos}"
+                        )
+
+    return violations

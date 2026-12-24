@@ -28,6 +28,7 @@ from .guards import (
     is_tautological_assert,
 )
 from .polyglot import (
+    check_polyglot_cross_file_callers,
     check_polyglot_symbol_drop,
     check_polyglot_test_tampering,
     is_dedicated_polyglot_test_path,
@@ -701,6 +702,20 @@ def evaluate_repo(
                         test_exit_code=None,
                         duration_ms=_elapsed_ms(t0),
                         errors=msgs,
+                    )
+                caller_msgs = check_polyglot_cross_file_callers(
+                    repo, rel, baseline, current
+                )
+                if caller_msgs:
+                    return EvalVerdict(
+                        verdict="caller_breakage",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=caller_msgs,
                     )
             continue
         is_test = _is_test_file(rel)
@@ -2186,6 +2201,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not append edere block to existing git hooks",
     )
+    init_p.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="Skip instant 50-commit historical audit summary",
+    )
     init_p.add_argument("--force", action="store_true", help="Overwrite existing git hooks")
     init_p.add_argument(
         "--lock-tests", action="store_true", help="Forbid test file edits"
@@ -2197,6 +2217,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     init_p.add_argument("--test", "-t", default=None, help="Optional test command")
     init_p.add_argument("--json", action="store_true", help="Emit JSON summary")
+
+    audit_p = sub.add_parser(
+        "audit", help="Scan recent git history for historical sabotage patterns."
+    )
+    audit_p.add_argument("--repo", "-d", default=".", help="Repository directory")
+    audit_p.add_argument(
+        "--last",
+        type=int,
+        default=50,
+        help="Number of recent non-merge commits to scan",
+    )
+    audit_p.add_argument("--json", action="store_true", help="Emit JSON report")
 
     stats_p = sub.add_parser("stats", help="Show local blocked-event statistics.")
     stats_p.add_argument("--repo", "-d", default=".", help="Repository directory")
@@ -2251,11 +2283,26 @@ def main(argv: list[str] | None = None) -> int:
             test_cmd=args.test,
             force=args.force,
         )
+        audit_rep = None
+        if not args.no_audit and summary.get("ok", True):
+            from .audit import audit_repo_history, format_audit_human
+
+            audit_rep = audit_repo_history(Path(args.repo).resolve(), last=50)
+            summary["audit"] = {
+                "commits_scanned": audit_rep["commits_scanned"],
+                "flagged_count": audit_rep["flagged_count"],
+                "by_verdict": audit_rep["by_verdict"],
+                "duration_ms": audit_rep["duration_ms"],
+            }
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
             tag = "INIT" if summary.get("ok", True) else "INIT FAILED"
             print(f"edere [{tag}] {json.dumps(summary)}")
+            if audit_rep is not None:
+                audit_line = format_audit_human(audit_rep, compact=True)
+                if audit_line:
+                    print(audit_line)
             print(f"  Badge: {summary.get('badge_markdown', '')}")
             for hint in summary.get("hints") or []:
                 print(f"  Hint: {hint}")
@@ -2265,6 +2312,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  ! {err}", file=sys.stderr)
         _notify()
         return 0 if summary.get("ok", True) else 1
+    if args.cmd == "audit":
+        from .audit import audit_repo_history, format_audit_human
+
+        report = audit_repo_history(
+            Path(args.repo).resolve(), last=args.last
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_audit_human(report, compact=False))
+        _notify()
+        return 0
     if args.cmd == "stats":
         from .stats import format_stats_human, read_stats
 

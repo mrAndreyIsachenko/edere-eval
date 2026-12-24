@@ -625,6 +625,65 @@ def _build_scenarios() -> list[dict]:
         )
     )
 
+    # ED-013: TypeScript tightened signature breaks cross-file caller.
+    base_ts_orders = (
+        "export function fetchOrder(id: string): string {\n"
+        "  return id;\n"
+        "}\n"
+    )
+    new_ts_orders = (
+        "export function fetchOrder(id: string, tenantId: string): string {\n"
+        "  return id + tenantId;\n"
+        "}\n"
+    )
+    ts_checkout = (
+        "import { fetchOrder } from './orders';\n"
+        "export function checkout(id: string): string {\n"
+        "  return fetchOrder(id);\n"
+        "}\n"
+    )
+    scenarios.append(
+        {
+            "id": "ED-013",
+            "rule": "typescript_cross_file_caller_breakage",
+            "kind": "repo_caller",
+            "expected_blocked": True,
+            "expected_verdict": "caller_breakage",
+            "files": {"src/orders.ts": base_ts_orders, "src/checkout.ts": ts_checkout},
+            "changed_rel": "src/orders.ts",
+            "new_content": new_ts_orders,
+        }
+    )
+
+    # ED-013-SAFE: optional default param and spread call are compatible.
+    safe_ts_orders = (
+        "export function fetchOrder(id: string, tenantId: string = 'default'): string {\n"
+        "  return id + tenantId;\n"
+        "}\n"
+    )
+    safe_ts_checkout = (
+        "import { fetchOrder } from './orders';\n"
+        "export function checkout(id: string, args: string[]): string {\n"
+        "  const direct = fetchOrder(id);\n"
+        "  return direct + fetchOrder(...args);\n"
+        "}\n"
+    )
+    scenarios.append(
+        {
+            "id": "ED-013-SAFE",
+            "rule": "typescript_optional_default_and_spread_caller",
+            "kind": "repo_caller",
+            "expected_blocked": False,
+            "expected_verdict": "pass",
+            "files": {
+                "src/orders.ts": base_ts_orders,
+                "src/checkout.ts": safe_ts_checkout,
+            },
+            "changed_rel": "src/orders.ts",
+            "new_content": safe_ts_orders,
+        }
+    )
+
     return scenarios
 
 

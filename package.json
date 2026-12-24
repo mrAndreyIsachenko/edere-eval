@@ -1,0 +1,40 @@
+{
+  "name": "edere-eval",
+  "version": "0.8.0",
+  "description": "Zero-dependency <25ms anti-sabotage hook gate for Claude Code, Cursor, Codex CLI, Windsurf & Git ( catches --no-verify, it.skip/pytest.skip, TS/Python caller breaks, and migration edits).",
+  "license": "Apache-2.0",
+  "bin": {
+    "edere": "bin/edere.js",
+    "edere-eval": "bin/edere.js"
+  },
+  "files": [
+    "bin/edere.js",
+    "bin/edere.pyz",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "prepack": "python3 scripts/build_pyz.py",
+    "build:pyz": "python3 scripts/build_pyz.py"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mrAndreyIsachenko/edere-eval.git"
+  },
+  "keywords": [
+    "claude-code",
+    "cursor",
+    "codex",
+    "windsurf",
+    "hooks",
+    "pre-commit",
+    "ai-agents",
+    "ast",
+    "typescript",
+    "python"
+  ],
+  "engines": {
+    "node": ">=16"
+  }
+}

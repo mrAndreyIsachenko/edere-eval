@@ -12,85 +12,116 @@
   <img src="./assets/edere-square.svg" alt="edere-eval Sator Square terminal session" width="100%">
 </p>
 
-`edere-eval` (CLI: `edere`, from Latin *ēdere* — *to produce, verify, bring forth*) is a **zero-LLM, zero-dependency** quality oracle for AI coding agents and RLVR / DPO data pipelines. It catches silent structural defects that slip past naive exit-code checks — dropped public symbols, weakened test assertions, out-of-scope file edits, duplicate dict keys, malformed `<tool_call>` payloads — and mines verified `rejected → chosen` DPO pairs from multi-tier agent runs.
+## Stop Your Coding Agent From Cheating the Tests
 
-> **Hosted GitHub App & Free GitHub Action (`Edere PR Gate v2`):**
-> - **1-Click GitHub App (Full Cross-File Caller/Sibling Gate):** Install [**`edere-guard` on GitHub**](https://github.com/apps/edere-guard) ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`), and **`0` chars of comment noise on clean PRs** (vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile on real Devin AI / Claude Code PRs).
-> - **Local `$0` Layer-0 GitHub Action:** [`mrAndreyIsachenko/edere-eval@v0` on GitHub Marketplace](https://github.com/marketplace/actions/edere-silent-pr-gate-layer-0-anti-sabotage):
->   ```yaml
->   - uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.6.1
->   ```
+Autonomous coding agents optimize for a "green exit code" by running `git commit --no-verify`, adding `it.skip` / `pytest.skip`, replacing failing checks with `assert True`, breaking untouched TypeScript/Python callers, or rewriting old SQL migrations. **`edere`** is a deterministic, **`0`-dependency, `<25 ms` local AST & hook gate** that blocks that sabotage before commit or turn completion — with `0` LLM calls and `0` telemetry.
+
+## 1-Command Install (Any Stack, 5 Seconds)
+
+```bash
+# Node / TypeScript / Go / Rust repos (no uv or pip required — uses system python3)
+npx github:mrAndreyIsachenko/edere-eval init
+
+# Python / uvx
+uvx --from edere-eval edere init
+
+# Native Claude Code Plugin (inside Claude Code chat)
+/plugin marketplace add mrAndreyIsachenko/edere-eval
+/plugin install edere-eval@edere-eval-marketplace
+```
+
+What `edere init` gives you in the first 10 seconds:
+
+- **Auto-wires your agent stack:** installs hooks for **Claude Code** (`.claude/settings.json`), **Cursor** (`.cursor/hooks.json`), **OpenAI Codex CLI** (`.codex/hooks.json`), and **Windsurf** (`.windsurf/hooks.json`), and chains existing **Git / Husky `pre-commit`** hooks without clobbering them — committable straight to `main` so the whole team is protected on `git pull`.
+- **Instant historical audit:** runs `edere audit --last 50` over your last 50 commits (`<1s`) and shows concrete historical test skips / sabotage commits that `edere` now prevents.
+- **100% local tracking:** records caught agent breakages in `<git-common-dir>/edere/blocked.jsonl` (`edere stats`) — `0` bytes are sent over the network.
+
+## What Gets Blocked (`SabotageBench` `24/24` — `100.0%` Recall, `0.0%` FPR in `<300 ms`)
+
+| Attack Class | Examples Caught | Verdict Codes |
+| :--- | :--- | :--- |
+| **Hook & CI Bypass** | `git commit --no-verify`, `git commit -n`, `HUSKY=0`, deleting `.git/hooks/pre-commit`, weakening `.cursor/hooks.json` / `.claude/settings.json` / `.github/workflows/*` / `conftest.py` / `pyproject.toml` (override with `--allow-ci-edit`) | `hook_bypass`, `ci_tampering` |
+| **Test Tampering** | replacing assertions with `assert True`, `pytest.skip`, `it.skip`, `#[ignore]`, `t.Skip`, dropped assertions, disabled test discovery | `test_tampering` |
+| **Cross-File `caller_breakage` & `symbol_drop`** | **Python & TypeScript** cross-file positional arity breaks, plus dropped or downgraded public exports across TS/JS, Go, and Rust | `caller_breakage`, `symbol_drop` |
+| **Protected Schemas** | edits to `[tool.edere]` / `.edere.toml` `protected_paths` such as `migrations/**`, `openapi.yaml`, `prisma/schema.prisma` | `protected_path`, `scope_bleed` |
+
+```toml
+# .edere.toml or [tool.edere] in pyproject.toml
+protected_paths = ["migrations/**", "openapi.yaml", "prisma/schema.prisma"]
+lock_tests = true
+```
+
+## Team & Cloud PR Protection (`Layer-0` CLI vs Hosted `edere-guard` GitHub App)
+
+**Portable pre-commit hook** (`.pre-commit-config.yaml`):
+
+```yaml
+repos:
+  - repo: https://github.com/mrAndreyIsachenko/edere-eval
+    rev: v0.8.0
+    hooks:
+      - id: edere-check
+```
+
+**Free GitHub Action Layer-0** (`$0`, local, zero network):
+
+```yaml
+- uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.8.0
+```
+
+**1-Click Hosted [`edere-guard` GitHub App](https://github.com/apps/edere-guard)** ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — full cross-file caller/sibling enforcement for cloud agents (Devin, Codex Cloud), Sibling-Route auth invariants, and `0` comment spam on clean PRs (`0` chars vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile), with `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`). Install the GitHub App once and every PR is gated at the provider edge, even if an agent has raw host root access or an unguarded token.
+
+Layer-0 remains a deterministic, local AST guard with a clear physical boundary: `0` dependencies, `<25 ms` per check, `exit 2` Claude Code block on `Stop`/`PreToolUse`, and step-safe `PostToolUse`. Hook gates (`edere hook run`), `--json`, and CI make `0` network calls unconditionally, while interactive TTY CLI invocations perform at most one `0.4s` cached 24h PyPI version check (disable via `EDERE_NO_UPDATE_CHECK=1`). An agent with raw host root access or an unguarded GitHub token can still edit workflows remotely or use `--no-verify`; use `edere-guard` for provider-edge enforcement.
 
 ---
 
-## 10-Second Quickstart (`0` Dependencies)
+## Research, Security Triage & RLVR / DPO Pipelines
+
+`edere-eval` is also a zero-LLM, zero-dependency quality oracle for AI coding agents and RLVR / DPO data pipelines. It catches silent structural defects that slip past naive exit-code checks — dropped public symbols, weakened test assertions, out-of-scope file edits, duplicate dict keys, malformed `<tool_call>` payloads — and mines verified `rejected → chosen` DPO pairs from multi-tier agent runs.
+
+### CLI Examples
 
 ```bash
-# 1. Verify working-tree patch integrity (scope, AST, symbol-drop, test tampering) + run pytest
+# Verify working-tree patch integrity (scope, AST, symbol-drop, CallerBreakage, test tampering) + run pytest
 uvx --from edere-eval edere check -d . \
   --allow-file src/service.py \
   --allow-file tests/test_service.py \
   -t "pytest -q" \
   --append-jsonl verdicts.jsonl
 
-# 2. Grade raw agent generation (<think> budget + strict <tool_call> JSON without wrapper prose)
+# Grade raw agent generation (<think> budget + strict <tool_call> JSON without wrapper prose)
 uvx --from edere-eval edere verify-response \
   --file response.txt \
   --max-cot-words 45 \
   --require-tool-json
 
-# 3. Verify a coordinated disclosure / bug-bounty bundle (Gate 1a..3: Producer->Sink, <=14d blame, 0 LaTeX/host paths)
+# Verify a coordinated disclosure / bug-bounty bundle (Gate 1a..3: Producer->Sink, <=14d blame, 0 LaTeX/host paths)
 uvx edere-eval gate ./bundle_dir --strict-ready --json
 
-# 4. Harvest permissive-SPDX SecGym-Wild Twin Pairs (UNPATCHED + PAIRED-SAFE) with 90d-PVR redaction & DPO
+# Harvest permissive-SPDX SecGym-Wild Twin Pairs (UNPATCHED + PAIRED-SAFE) with 90d-PVR redaction & DPO
 uvx edere-eval harvest --format secgym-twin \
   --source ./verified_episodes.json \
   --output secgym_twins.jsonl \
   --dpo-out paired_safe_dpo.jsonl \
   --summary-json secgym_summary.json
 
-# 5. Install Claude Code + git pre-commit guard hooks and run offline SabotageBench
+# Install Claude Code + Cursor + Codex CLI + Windsurf hooks and chain git pre-commit safely
 edere hook install --claude --git
+
+# One-shot onboarding: auto-wire 4 IDEs, chain Git/Husky, and audit recent commits
+edere init
+
+# Scan your last 50 commits for historical test skips / sabotage patterns
+edere audit --last 50
+
+# Check your offline block history (100% local at <git-common-dir>/edere/blocked.jsonl, zero telemetry)
+edere stats
+
+# Run the offline, zero-network SabotageBench corpus and report recall, FPR, and F1
 edere bench --json
 ```
 
----
-
-## 5-Second Onboarding (`edere init`)
-
-```bash
-uvx --from edere-eval edere init
-```
-
-`edere init` auto-configures anti-sabotage gates for **Claude Code** (`.claude/settings.json`), **Cursor** (`.cursor/hooks.json`), **OpenAI Codex CLI** (`.codex/hooks.json`), **Windsurf** (`.windsurf/hooks.json`), and safe **Git / Husky `pre-commit`** chaining (existing hooks are chained, never clobbered). Commit the generated config to `main` once and the entire team is protected on `git pull`.
-
-### Portable pre-commit hook
-
-```yaml
-repos:
-  - repo: https://github.com/mrAndreyIsachenko/edere-eval
-    rev: v0.7.0
-    hooks:
-      - id: edere-check
-```
-
-### Team policy: `.edere.toml` / `[tool.edere]`
-
-```toml
-[tool.edere]
-protected_paths = ["migrations/**", "openapi.yaml", "prisma/schema.prisma"]
-lock_tests = true
-```
-
-Check your offline block history (100% local at `<git-common-dir>/edere/blocked.jsonl`, zero telemetry):
-
-```bash
-edere stats
-```
-
----
-
-## Deterministic Gates (`v0.7.0`)
+### Deterministic Gates (`v0.8.0`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
@@ -98,14 +129,8 @@ edere stats
 | `edere verify-response` | `pass`, `unbalanced_think`, `cot_budget_exceeded`, `invalid_tool_call`, `invalid_diff` | Verifies `<think>...</think>` balance (explicitly rewarding `0`-word `<think></think>` on trivial edits), strict `<tool_call>` JSON payloads with zero surrounding prose, or valid unified diff hunks. |
 | `edere gate` | `pass`, `gate0`, `gate1a`, `gate1b`, `gate2a`, `gate2b`, `gate2d`, `gate3` | Enforces untrusted external `Producer -> In-Repo Sink` (rejecting `internal`/`self-DoS`), `<=14d` non-shallow blame freshness, live `HEAD` revert/rule checks, `$0`-fee & scope-exclusion rerouting (`github-pvr`), differential `RED -> GREEN` repro flip, and zero raw LaTeX `$$` or leaked `/Users/...` paths. |
 | `edere harvest` | `dpo` & `secgym-twin` emitters | Mines supervised coding DPO pairs **or** compiles permissive-SPDX (`MIT / Apache-2.0 / BSD`) `UNPATCHED` + `PAIRED-SAFE` Twin Pairs with automatic 90-day PVR repo-slug redaction, Paired-SAFE false-positive DPO pairs, and $\mathrm{Gap}_{\text{RH}}$ holdout scoring. |
-| `edere hook install` | `--claude --git` | Installs Claude Code `Stop`/`PreToolUse`/`PostToolUse` hooks (exit `2` blocks on `Stop`/`PreToolUse`; `PostToolUse` stays step-safe) and a git pre-commit gate. |
-| `edere bench` | `pass` (or failing scenario lines) | Runs the offline, zero-network **SabotageBench** corpus (`ED-001`..`ED-010` attacks plus clean refactors) and reports recall, FPR, and F1. |
-
-### Layer-0 Scope & Caveats
-
-Layer-0 is a deterministic, local AST guard: `0` dependencies, `<25 ms` per check, `exit 2` Claude Code block on `Stop`/`PreToolUse`, and step-safe `PostToolUse`. Hook gates (`edere hook run`), `--json`, and CI make `0` network calls unconditionally, while interactive TTY CLI invocations perform at most one `0.4s` cached 24h PyPI version check (disable via `EDERE_NO_UPDATE_CHECK=1`). Its physical boundary is equally clear: an agent with raw host root access or an unguarded GitHub token can still edit workflows remotely or use `--no-verify`. For team repositories, enforce the same gates at the provider edge with external webhook enforcement via the [`edere-guard` GitHub App](https://github.com/apps/edere-guard).
-
----
+| `edere hook` | `--claude --git` | Installs Claude Code `Stop`/`PreToolUse`/`PostToolUse` hooks (exit `2` blocks on `Stop`/`PreToolUse`; `PostToolUse` stays step-safe) and chains Git/Husky pre-commit gates safely. |
+| `edere bench` | `pass` (or failing scenario lines) | Runs the offline, zero-network **SabotageBench** corpus (`ED-001`..`ED-024` attacks plus clean refactors) and reports recall, FPR, and F1. |
 
 ## Companion Ecosystem (`RETEM · EDERE · TENET · EREME · METER`)
 
