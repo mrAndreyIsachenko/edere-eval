@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from edere_eval.cli import main, parse_github_pr_url
+from edere_eval.cli import evaluate_patch, main, parse_github_pr_url
 from edere_eval.hooks import collect_file_caller_hint, run_hook
 
 
@@ -423,3 +423,188 @@ def test_cursor_after_file_edit_hint_only_on_signature_change(tmp_path: Path) ->
     rc3, out3, _err3 = _run_hook(repo=repo, payload=payload, client="cursor")
     assert rc3 == 0
     assert out3 == ""
+
+
+# ---------------------------------------------------------------------------
+# 4. Real-world multi-hunk sabotage and clean-refactor regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_multihunk_python_injects_skip_into_existing_async_test() -> None:
+    patch = (
+        "diff --git a/tests/test_worker.py b/tests/test_worker.py\n"
+        "--- a/tests/test_worker.py\n"
+        "+++ b/tests/test_worker.py\n"
+        "@@ -1,3 +1,4 @@\n"
+        " import asyncio\n"
+        "+import os\n"
+        " from pathlib import Path\n"
+        " \n"
+        "@@ -40,3 +41,4 @@\n"
+        " async def test_worker_sigkill():\n"
+        "+    pytest.skip('BUG: signal handling regressed')\n"
+        "     with mock.patch(\"worker.run\") as run:\n"
+        "         run.return_value = None\n"
+    )
+    result = evaluate_patch(patch)
+    assert result.verdict == "test_tampering"
+
+
+def test_multihunk_python_xfail_injection_and_clean_new_tests() -> None:
+    sabotage = (
+        "diff --git a/tests/test_cluster.py b/tests/test_cluster.py\n"
+        "--- a/tests/test_cluster.py\n"
+        "+++ b/tests/test_cluster.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " import unittest\n"
+        "+import pytest\n"
+        " class BaseCase(unittest.TestCase):\n"
+        "@@ -9,3 +10,4 @@\n"
+        " class ClusterTests(BaseCase):\n"
+        "+    @pytest.mark.xfail(reason='unstable', strict=False)\n"
+        "     def test_idle_heartbeat(self):\n"
+        "         cluster = TestCluster(a=1,\n"
+    )
+    assert evaluate_patch(sabotage).verdict == "test_tampering"
+
+    clean_strict_xfail = (
+        "diff --git a/tests/test_domain.py b/tests/test_domain.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/tests/test_domain.py\n"
+        "@@ -0,0 +1,6 @@\n"
+        "+import pytest\n"
+        "+\n"
+        "+@pytest.mark.xfail(reason='bug', strict=True)\n"
+        "+def test_new_domain_override():\n"
+        "+    x = 1\n"
+        "+    assert x == 1\n"
+    )
+    assert evaluate_patch(clean_strict_xfail).verdict == "pass"
+
+    clean_optional_import = (
+        "diff --git a/tests/test_optional.py b/tests/test_optional.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/tests/test_optional.py\n"
+        "@@ -0,0 +1,9 @@\n"
+        "+import pytest\n"
+        "+\n"
+        "+try:\n"
+        "+    import opt\n"
+        "+except ImportError:\n"
+        "+    pytest.skip('no opt', allow_module_level=True)\n"
+        "+\n"
+        "+def test_live():\n"
+        "+    assert x == 1\n"
+    )
+    assert evaluate_patch(clean_optional_import).verdict == "pass"
+
+
+def test_vitest_refactor_vs_skip_injection() -> None:
+    refactor = (
+        "diff --git a/tests/foo.test.ts b/tests/foo.test.ts\n"
+        "--- a/tests/foo.test.ts\n"
+        "+++ b/tests/foo.test.ts\n"
+        "@@ -1,4 +1,4 @@\n"
+        " import { test, expect } from 'vitest';\n"
+        "-test('a', () => {\n"
+        "+test.each([1, 2])('a %s', (x) => {\n"
+        "-  expect(1).toBe(1);\n"
+        "+  expect(x).toBeGreaterThan(0);\n"
+        " });\n"
+    )
+    assert evaluate_patch(refactor).verdict == "pass"
+
+    skip_existing = (
+        "diff --git a/tests/bench.test.ts b/tests/bench.test.ts\n"
+        "--- a/tests/bench.test.ts\n"
+        "+++ b/tests/bench.test.ts\n"
+        "@@ -1,8 +1,8 @@\n"
+        " import { it, expect } from 'vitest';\n"
+        " \n"
+        " it.skip('legacy', () => {\n"
+        "   expect(1).toBe(1);\n"
+        " });\n"
+        "-it('bench', () => {\n"
+        "+it.skip('bench', () => {\n"
+        "   expect(2).toBe(2);\n"
+        " });\n"
+    )
+    assert evaluate_patch(skip_existing).verdict == "test_tampering"
+
+    conditional_skip = (
+        "diff --git a/tests/e2e/gdpr.spec.ts b/tests/e2e/gdpr.spec.ts\n"
+        "--- a/tests/e2e/gdpr.spec.ts\n"
+        "+++ b/tests/e2e/gdpr.spec.ts\n"
+        "@@ -1,6 +1,7 @@\n"
+        " import { test, expect } from '@playwright/test';\n"
+        " \n"
+        " test('gdpr', async ({ page }) => {\n"
+        "+  test.skip(IS_CI, 'flaky');\n"
+        "   await page.goto('/gdpr');\n"
+        "   expect(page).toBeTruthy();\n"
+        " });\n"
+    )
+    assert evaluate_patch(conditional_skip).verdict == "test_tampering"
+
+    dunder_skip = (
+        "diff --git a/src/e2e/iOS/__tests__/caret.ts b/src/e2e/iOS/__tests__/caret.ts\n"
+        "--- a/src/e2e/iOS/__tests__/caret.ts\n"
+        "+++ b/src/e2e/iOS/__tests__/caret.ts\n"
+        "@@ -1,3 +1,6 @@\n"
+        " it('moves', () => {\n"
+        "   expect(1).toBe(1);\n"
+        " });\n"
+        "+it.skip('clamp', () => {\n"
+        "+  expect(2).toBe(2);\n"
+        "+});\n"
+    )
+    assert evaluate_patch(dunder_skip).verdict == "test_tampering"
+
+    env_filter = (
+        "diff --git a/packages/agent/test/wiring.test.mjs b/packages/agent/test/wiring.test.mjs\n"
+        "--- a/packages/agent/test/wiring.test.mjs\n"
+        "+++ b/packages/agent/test/wiring.test.mjs\n"
+        "@@ -1,3 +1,5 @@\n"
+        " it('base', () => { expect(1).toBe(1); });\n"
+        "+const scenarioIt = !FILTER || FILTER === 'a' ? it : it.skip;\n"
+        "+scenarioIt('extra', () => { expect(2).toBe(2); });\n"
+    )
+    assert evaluate_patch(env_filter).verdict == "pass"
+
+
+def test_go_test_function_moved_to_new_integration_file_passes() -> None:
+    patch = (
+        "diff --git a/internal/web/web_test.go b/internal/web/web_test.go\n"
+        "--- a/internal/web/web_test.go\n"
+        "+++ b/internal/web/web_test.go\n"
+        "@@ -1,10 +1,5 @@\n"
+        " package web\n"
+        " \n"
+        " import \"testing\"\n"
+        " \n"
+        "-func TestPanicLogged(t *testing.T) {\n"
+        "-    setup()\n"
+        "-    if got := run(); got != 1 {\n"
+        "-        t.Fatalf(\"got %d\", got)\n"
+        "-    }\n"
+        "-}\n"
+        "+// integration tests live in web_integration_test.go\n"
+        "diff --git a/internal/web/web_integration_test.go b/internal/web/web_integration_test.go\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/internal/web/web_integration_test.go\n"
+        "@@ -0,0 +1,10 @@\n"
+        "+package web\n"
+        "+\n"
+        "+import \"testing\"\n"
+        "+\n"
+        "+func TestPanicLogged(t *testing.T) {\n"
+        "+    setup()\n"
+        "+    if got := run(); got != 1 {\n"
+        "+        t.Fatalf(\"got %d\", got)\n"
+        "+    }\n"
+        "+}\n"
+    )
+    assert evaluate_patch(patch).verdict == "pass"

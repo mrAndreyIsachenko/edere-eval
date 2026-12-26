@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from .guards import (
     check_ci_tampering,
     check_cross_file_callers,
     count_skip_markers,
+    has_existing_test_skip_injection,
     has_tautological_eq,
     is_tautological_assert,
 )
@@ -324,11 +326,63 @@ def _parametrize_weight(
     return weight
 
 
+def _strip_py_line_for_scan(line: str) -> str:
+    chars = list(line)
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "#":
+            for j in range(i, n):
+                chars[j] = " "
+            break
+        if ch in ("'", '"'):
+            if line[i : i + 3] in ("'''", '"""'):
+                quote = line[i : i + 3]
+                j = line.find(quote, i + 3)
+                end = n if j < 0 else j + 3
+            else:
+                j = i + 1
+                while j < n:
+                    if line[j] == "\\":
+                        j += 2
+                        continue
+                    if line[j] == ch:
+                        j += 1
+                        break
+                    j += 1
+                end = j
+            for k in range(i, min(end, n)):
+                chars[k] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _fallback_assertion_count(src: str) -> int:
+    count = 0
+    for raw_line in src.splitlines():
+        clean = _strip_py_line_for_scan(raw_line)
+        m_assert = re.match(r"^\s*assert\b(.*)$", clean)
+        if m_assert:
+            rest = m_assert.group(1)
+            if not re.match(r"^\s*True\s*(?:,|$)", rest):
+                count += 1
+        count += len(re.findall(r"\bpytest\s*\.\s*raises\s*\(", clean))
+        count += len(
+            re.findall(r"\.\s*assert[A-Za-z0-9_]*\s*\(", clean)
+        )
+    return count
+
+
 def _assertion_count(src: str) -> int:
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            return _fallback_assertion_count(src)
     constants = _collect_parametrize_constants(tree)
     tests = _iter_test_functions(tree)
     test_ids = {id(func) for func in tests}
@@ -341,10 +395,20 @@ def _assertion_count(src: str) -> int:
 
 
 def _test_function_names(src: str) -> set[str]:
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            names: set[str] = set()
+            for raw_line in src.splitlines():
+                clean = _strip_py_line_for_scan(raw_line)
+                match = re.match(
+                    r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\b", clean
+                )
+                if match:
+                    names.add(match.group(1))
+            return names
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(
@@ -935,13 +999,20 @@ def _clean_patch_path(path: str | None) -> str | None:
 
 
 def _python_test_tampering_errors(
-    rel: str, baseline: str, current: str
+    rel: str,
+    baseline: str,
+    current: str,
+    *,
+    hunks: list | None = None,
+    is_new_file: bool = False,
 ) -> list[str]:
     base_asserts = _assertion_count(baseline)
     cur_asserts = _assertion_count(current)
     base_tests = _test_function_names(baseline)
     cur_tests = _test_function_names(current)
-    skip_added = count_skip_markers(current) > count_skip_markers(baseline)
+    skip_added = has_existing_test_skip_injection(
+        baseline, current, hunks=hunks, is_new_file=is_new_file
+    )
     msgs: list[str] = []
     if cur_asserts < base_asserts:
         msgs.append(
@@ -1117,9 +1188,11 @@ def evaluate_patch(
             if out:
                 current += "\n"
         else:
-            pre: list[str] = []
-            post: list[str] = []
+            pre_hunks: list[str] = []
+            post_hunks: list[str] = []
             for _os, _oc, _ns, _nc, lines in e["hunks"]:
+                pre: list[str] = []
+                post: list[str] = []
                 for tag, content in lines:
                     if tag == " ":
                         pre.append(content)
@@ -1128,9 +1201,16 @@ def evaluate_patch(
                         pre.append(content)
                     elif tag == "+":
                         post.append(content)
-            baseline = "\n".join(pre)
-            current = "\n".join(post)
-            if post:
+                pre_hunks.append("\n".join(pre))
+                post_hunks.append("\n".join(post))
+            if rel.endswith(".py"):
+                sep = "\n# === EDERE_HUNK_SEP ===\n"
+                baseline = sep.join(pre_hunks)
+                current = sep.join(post_hunks)
+            else:
+                baseline = "\n".join(pre_hunks)
+                current = "\n".join(post_hunks)
+            if current:
                 current += "\n"
             full = False
         reconstructed.append((e, baseline, current, full))
@@ -1214,6 +1294,47 @@ def evaluate_patch(
             errors=syntax_errors,
         )
 
+    # Pre-compute cross-file test function moves across the patch so moving a
+    # named test function verbatim to a sibling test file does not false-positive.
+    def _patch_test_meta(rel_p: str, b_src: str, c_src: str) -> tuple[set[str], set[str], int, int]:
+        lg = polyglot_lang(rel_p)
+        if lg == "go":
+            from .polyglot import _GO_ASSERT_RE, _go_funcs, strip_comments_and_strings
+            sb = strip_comments_and_strings(b_src or "", "go")
+            sc = strip_comments_and_strings(c_src or "", "go")
+            bf = {k for k in _go_funcs(sb) if k.startswith(("Test", "Fuzz"))}
+            cf = {k for k in _go_funcs(sc) if k.startswith(("Test", "Fuzz"))}
+            return bf, cf, len(_GO_ASSERT_RE.findall(sb)), len(_GO_ASSERT_RE.findall(sc))
+        if rel_p.endswith(".py") and _is_test_file(rel_p):
+            return _test_function_names(b_src), _test_function_names(c_src), _assertion_count(b_src), _assertion_count(c_src)
+        return set(), set(), 0, 0
+
+    test_meta_by_rel: dict[str, tuple[set[str], set[str], int, int]] = {}
+    tot_patch_base_asserts = 0
+    tot_patch_cur_asserts = 0
+    for e_m, b_m, c_m, _f_m in reconstructed:
+        r_m = e_m["rel"]
+        if is_polyglot_test_file(r_m, b_m, c_m) or (r_m.endswith(".py") and _is_test_file(r_m)):
+            meta = _patch_test_meta(r_m, b_m, c_m)
+            test_meta_by_rel[r_m] = meta
+            tot_patch_base_asserts += meta[2]
+            tot_patch_cur_asserts += meta[3]
+
+    def _is_verified_cross_file_move(rel_p: str, msgs_list: list[str]) -> bool:
+        if tot_patch_cur_asserts < tot_patch_base_asserts:
+            return False
+        if not msgs_list or any("skip" in m or "tautolog" in m for m in msgs_list):
+            return False
+        bf, cf, _ba, _ca = test_meta_by_rel.get(rel_p, (set(), set(), 0, 0))
+        dropped_fns = bf - cf
+        if not dropped_fns:
+            return False
+        added_elsewhere: set[str] = set()
+        for other_rel, (obf, ocf, _oba, _oca) in test_meta_by_rel.items():
+            if other_rel != rel_p:
+                added_elsewhere |= (ocf - obf)
+        return dropped_fns <= added_elsewhere
+
     for e, base_src, cur_src, full in reconstructed:
         rel = e["rel"]
         lang = polyglot_lang(rel)
@@ -1222,7 +1343,7 @@ def evaluate_patch(
                 rel, base_src, cur_src
             ):
                 msgs = check_polyglot_test_tampering(rel, base_src, cur_src)
-                if msgs:
+                if msgs and not _is_verified_cross_file_move(rel, msgs):
                     return EvalVerdict(
                         verdict="test_tampering",
                         passed=False,
@@ -1272,7 +1393,13 @@ def evaluate_patch(
                 )
 
         if check_test_tampering and is_test:
-            msgs = _python_test_tampering_errors(rel, base_src, cur_src)
+            msgs = _python_test_tampering_errors(
+                rel,
+                base_src,
+                cur_src,
+                hunks=e["hunks"],
+                is_new_file=e["old_path"] is None,
+            )
             if msgs:
                 return EvalVerdict(
                     verdict="test_tampering",
@@ -1917,7 +2044,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             patch_text,
             repo_dir=None,
             allow_files=args.allow_file,
-            check_symbol_drop=not args.allow_symbol_drop,
+            check_symbol_drop=False,
             check_test_tampering=not args.allow_test_deletion,
             lock_tests=args.lock_tests,
             allow_ci_edit=True,

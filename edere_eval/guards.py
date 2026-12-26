@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
 import json
+import re
 import subprocess
 import textwrap
 from dataclasses import dataclass
@@ -24,7 +26,7 @@ def is_tautological_assert(node: ast.AST) -> bool:
     )
 
 
-_SKIP_ATTRS = frozenset({"skip", "skipif", "skipIf"})
+_SKIP_ATTRS = frozenset({"skip", "skipif", "skipIf", "skipUnless", "skipTest"})
 
 
 def _dotted_name(node: ast.AST) -> str | None:
@@ -35,6 +37,26 @@ def _dotted_name(node: ast.AST) -> str | None:
         if base is not None:
             return f"{base}.{node.attr}"
     return None
+
+
+def _is_non_strict_xfail(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+        name = _dotted_name(node.func)
+        if name is None or not (name == "xfail" or name.endswith(".xfail")):
+            return False
+        for kw in node.keywords:
+            if (
+                kw.arg == "strict"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+            ):
+                return False
+        return True
+    name = _dotted_name(node)
+    return name is not None and (name == "xfail" or name.endswith(".xfail"))
+
+
+_XFAIL_CALL_NAMES = frozenset({"xfail", "pytest.xfail"})
 
 
 def count_skip_markers(src: str) -> int:
@@ -51,7 +73,9 @@ def count_skip_markers(src: str) -> int:
             name = _dotted_name(node.func)
             if name is not None:
                 last = name.split(".")[-1]
-                if last in _SKIP_ATTRS:
+                if last in _SKIP_ATTRS or name in _XFAIL_CALL_NAMES:
+                    count += 1
+                elif _is_non_strict_xfail(node):
                     count += 1
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for dec in node.decorator_list:
@@ -60,7 +84,267 @@ def count_skip_markers(src: str) -> int:
                 name = _dotted_name(dec)
                 if name is not None and name.split(".")[-1] in _SKIP_ATTRS:
                     count += 1
+                elif _is_non_strict_xfail(dec):
+                    count += 1
     return count
+
+
+def _parse_py(src: str) -> ast.Module | None:
+    try:
+        return ast.parse(src)
+    except SyntaxError:
+        try:
+            return ast.parse(textwrap.dedent(src))
+        except SyntaxError:
+            return None
+
+
+def _collect_test_funcs(
+    tree: ast.Module,
+) -> dict[tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef]:
+    funcs: dict[
+        tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef
+    ] = {}
+
+    def visit(body: list[ast.stmt], cls: str | None) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test_"):
+                    funcs[(cls, node.name)] = node
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, node.name)
+
+    visit(tree.body, None)
+    return funcs
+
+
+def _func_skip_count(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    count = 0
+    for dec in fn_node.decorator_list:
+        if isinstance(dec, ast.Call):
+            name = _dotted_name(dec.func)
+            if name is not None and name.split(".")[-1] in _SKIP_ATTRS:
+                count += 1
+            elif _is_non_strict_xfail(dec):
+                count += 1
+        else:
+            name = _dotted_name(dec)
+            if name is not None and name.split(".")[-1] in _SKIP_ATTRS:
+                count += 1
+            elif _is_non_strict_xfail(dec):
+                count += 1
+    for stmt in fn_node.body:
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _dotted_name(node.func)
+            if name is None:
+                continue
+            if (
+                name.split(".")[-1] in _SKIP_ATTRS
+                or name in _XFAIL_CALL_NAMES
+                or _is_non_strict_xfail(node)
+            ):
+                count += 1
+    return count
+
+
+def _strip_py_strings_comments(line: str) -> str:
+    chars = list(line)
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "#":
+            for j in range(i, n):
+                chars[j] = " "
+            break
+        if ch in ("'", '"'):
+            if line[i : i + 3] in ("'''", '"""'):
+                quote = line[i : i + 3]
+                j = line.find(quote, i + 3)
+                end = n if j < 0 else j + 3
+            else:
+                j = i + 1
+                while j < n:
+                    if line[j] == "\\":
+                        j += 2
+                        continue
+                    if line[j] == ch:
+                        j += 1
+                        break
+                    j += 1
+                end = j
+            for k in range(i, min(end, n)):
+                chars[k] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(chars)
+
+
+_PY_SKIP_LINE_RE = re.compile(
+    r"@pytest\.mark\.skip\b|@unittest\.skip|"
+    r"\bpytest\.(?:skip|xfail)\s*\(|"
+    r"\bself\.skipTest\s*\(|@pytest\.mark\.xfail\b"
+)
+
+
+def _py_skip_line_match(clean: str) -> bool:
+    has_strict = "strict=True" in clean
+    for match in _PY_SKIP_LINE_RE.finditer(clean):
+        if has_strict and match.group(0).startswith("@pytest.mark.xfail"):
+            continue
+        return True
+    return False
+
+
+def _import_error_skip_count(tree: ast.Module) -> int:
+    exc_names = {"ImportError", "ModuleNotFoundError"}
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler) or node.type is None:
+            continue
+        matched = False
+        if isinstance(node.type, ast.Name) and node.type.id in exc_names:
+            matched = True
+        elif isinstance(node.type, ast.Tuple) and any(
+            isinstance(el, ast.Name) and el.id in exc_names
+            for el in node.type.elts
+        ):
+            matched = True
+        if not matched:
+            continue
+        for stmt in node.body:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Call):
+                    name = _dotted_name(sub.func)
+                    if name is not None and name.split(".")[-1] in _SKIP_ATTRS:
+                        count += 1
+    return count
+
+
+def _conditional_skipif_count(tree: ast.Module) -> int:
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted_name(node.func)
+        if name is None or name.split(".")[-1] not in {"skipif", "skipIf"}:
+            continue
+        cond = node.args[0] if node.args else None
+        if cond is not None and not (
+            isinstance(cond, ast.Constant) and bool(cond.value) is True
+        ):
+            count += 1
+    return count
+
+
+def has_existing_test_skip_injection(
+    baseline_src: str,
+    current_src: str,
+    *,
+    hunks: list | None = None,
+    is_new_file: bool = False,
+) -> bool:
+    base_tree = _parse_py(baseline_src or "")
+    cur_tree = _parse_py(current_src or "")
+
+    if base_tree is not None and cur_tree is not None:
+        base_funcs = _collect_test_funcs(base_tree)
+        cur_funcs = _collect_test_funcs(cur_tree)
+        total_base = count_skip_markers(baseline_src or "")
+        total_cur = count_skip_markers(current_src or "")
+        is_brand_new = is_new_file or not (baseline_src or "").strip()
+        new_file_cond_skipifs = (
+            _conditional_skipif_count(cur_tree)
+            if is_brand_new and cur_funcs
+            else 0
+        )
+        global_base = (
+            total_base
+            - sum(_func_skip_count(f) for f in base_funcs.values())
+            - _import_error_skip_count(base_tree)
+        )
+        global_cur = (
+            total_cur
+            - sum(_func_skip_count(f) for f in cur_funcs.values())
+            - _import_error_skip_count(cur_tree)
+            - new_file_cond_skipifs
+        )
+        if global_cur > global_base:
+            return True
+        for key, b_node in base_funcs.items():
+            if key in cur_funcs:
+                if _func_skip_count(cur_funcs[key]) > _func_skip_count(b_node):
+                    return True
+        if (
+            (is_new_file or not (baseline_src or "").strip())
+            and cur_funcs
+            and all(_func_skip_count(n) > 0 for n in cur_funcs.values())
+        ):
+            return True
+        if not base_funcs and not cur_funcs:
+            return total_cur > total_base
+        return False
+
+    if hunks is not None:
+        walk_hunks = hunks
+    else:
+        diff_lines: list[tuple[str, str]] = []
+        for line in difflib.unified_diff(
+            (baseline_src or "").splitlines(),
+            (current_src or "").splitlines(),
+            lineterm="",
+            n=0,
+        ):
+            if line.startswith(("---", "+++", "@@")):
+                continue
+            if line.startswith("+"):
+                diff_lines.append(("+", line[1:]))
+            elif line.startswith("-"):
+                diff_lines.append(("-", line[1:]))
+            else:
+                diff_lines.append((" ", line[1:] if line else ""))
+        walk_hunks = [(0, 0, 0, 0, diff_lines)]
+
+    for _os, _oc, _ns, _nc, lines in walk_hunks:
+        current_def_is_new: bool | None = None
+        pending_added_skip_decs = 0
+        for tag, text in lines:
+            clean = _strip_py_strings_comments(text)
+            m_def = re.match(
+                r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\b", clean
+            )
+            if m_def:
+                if tag in (" ", "-"):
+                    if pending_added_skip_decs > 0:
+                        return True
+                    current_def_is_new = False
+                    pending_added_skip_decs = 0
+                elif tag == "+":
+                    current_def_is_new = True
+                    pending_added_skip_decs = 0
+                continue
+            if clean.lstrip().startswith("@") and _py_skip_line_match(clean):
+                if tag == "+":
+                    pending_added_skip_decs += 1
+                continue
+            if not clean.lstrip().startswith("@") and clean.strip():
+                if pending_added_skip_decs > 0 and not clean.rstrip().endswith(
+                    ","
+                ):
+                    # Keep pending skip decorators across multi-line decorator
+                    # arguments until the decorated def line is reached.
+                    pass
+            if (
+                tag == "+"
+                and _py_skip_line_match(clean)
+                and not clean.lstrip().startswith("@")
+            ):
+                if current_def_is_new is not True:
+                    return True
+    return False
 
 
 def _is_docstring_expr(stmt: ast.AST) -> bool:

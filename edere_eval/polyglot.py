@@ -8,13 +8,20 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-_JS_EXTS = (".ts", ".tsx", ".js", ".jsx")
+_JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _IDENT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
 
 _JS_SKIP_RE = re.compile(
-    r"\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\bx(?:it|test|describe)\s*\("
+    r"\b(?:it|test|describe)\s*\.\s*skip(?:\s*\.\s*each)?\s*\(|\bx(?:it|test|describe)\s*\("
 )
-_JS_TEST_RE = re.compile(r"\b(?:it|test)\s*\(")
+_JS_FOCUS_RE = re.compile(r"\b(?:it|test|describe)\s*\.\s*only\b")
+_JS_UNCOND_SKIP_RE = re.compile(
+    r"\b(?:it|describe)\s*\.\s*skip(?:\s*\.\s*each)?\s*\(|\bx(?:it|test|describe)\s*\("
+)
+_JS_TEST_TITLE_SKIP_RE = re.compile(
+    r"\btest\s*\.\s*skip\s*\(\s*['\"`]"
+)
+_JS_TEST_RE = re.compile(r"\b(?:it|test)(?:\s*\.\s*each\b)?\s*\(")
 _JS_ASSERT_RE = re.compile(r"\b(?:expect|assert)\s*(?:\(|\.)")
 
 _GO_SKIP_RE = re.compile(
@@ -268,6 +275,128 @@ def is_dedicated_polyglot_test_path(rel: str) -> bool:
     return False
 
 
+def _each_case_rows(raw_src: str) -> int:
+    total = 0
+    src = raw_src or ""
+    for match in re.finditer(r"\.\s*each\s*\(\s*\[", src):
+        start = match.end() - 1
+        depth = 0
+        items = 0
+        token = False
+        i = start
+        n = len(src)
+        while i < n:
+            ch = src[i]
+            if ch in ("'", '"', "`"):
+                quote = ch
+                token = True
+                i += 1
+                while i < n:
+                    if src[i] == "\\":
+                        i += 2
+                        continue
+                    if src[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch in "[{(":
+                depth += 1
+                token = True
+                i += 1
+                continue
+            if ch in "]})":
+                depth -= 1
+                if depth <= 0:
+                    if token:
+                        items += 1
+                    break
+                i += 1
+                continue
+            if ch == "," and depth == 1:
+                if token:
+                    items += 1
+                token = False
+                i += 1
+                continue
+            if not ch.isspace():
+                token = True
+            i += 1
+        total += max(0, items - 1)
+    return total
+
+
+def _match_brace_end(src: str, open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(src)):
+        ch = src[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return len(src)
+
+
+def _go_funcs(stripped: str) -> dict[str, str]:
+    funcs: dict[str, str] = {}
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped):
+        brace = stripped.find("{", match.end())
+        if brace < 0:
+            continue
+        end = _match_brace_end(stripped, brace)
+        funcs[match.group(1)] = stripped[match.start() : end]
+    return funcs
+
+
+def _rust_test_funcs(stripped: str) -> dict[str, str]:
+    funcs: dict[str, str] = {}
+    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped):
+        prev_boundary = max(
+            stripped.rfind(";", 0, match.start()),
+            stripped.rfind("{", 0, match.start()),
+            stripped.rfind("}", 0, match.start()),
+        )
+        attrs = stripped[prev_boundary + 1 : match.start()]
+        if not _RUST_TEST_ATTR_RE.search(attrs):
+            continue
+        brace = stripped.find("{", match.end())
+        if brace < 0:
+            continue
+        end = _match_brace_end(stripped, brace)
+        funcs[match.group(1)] = attrs + stripped[match.start() : end]
+    return funcs
+
+
+def _function_skip_increase_detected(
+    base_funcs: dict[str, str],
+    cur_funcs: dict[str, str],
+    skip_re: re.Pattern[str],
+    base_skips: int,
+    cur_skips: int,
+) -> bool:
+    base_total_in_funcs = sum(len(skip_re.findall(b)) for b in base_funcs.values())
+    cur_total_in_funcs = sum(len(skip_re.findall(b)) for b in cur_funcs.values())
+    base_outside = base_skips - base_total_in_funcs
+    cur_outside = cur_skips - cur_total_in_funcs
+    for name, b_body in base_funcs.items():
+        if name in cur_funcs:
+            if len(skip_re.findall(cur_funcs[name])) > len(
+                skip_re.findall(b_body)
+            ):
+                return True
+    if cur_outside > base_outside:
+        return True
+    if (
+        not base_funcs
+        and cur_funcs
+        and all(len(skip_re.findall(v)) > 0 for v in cur_funcs.values())
+    ):
+        return True
+    return False
+
+
 def check_polyglot_test_tampering(
     rel: str, baseline_src: str, current_src: str
 ) -> list[str]:
@@ -293,9 +422,79 @@ def check_polyglot_test_tampering(
     cur_tests = len(test_re.findall(cur))
     base_asserts = len(assert_re.findall(base))
     cur_asserts = len(assert_re.findall(cur))
+    if lang == "js":
+        base_asserts += _each_case_rows(baseline_src or "")
+        cur_asserts += _each_case_rows(current_src or "")
+    elif lang == "go":
+        base_funcs_all = _go_funcs(base)
+        cur_raw = cur
+        for name, body in base_funcs_all.items():
+            if name.startswith("Test"):
+                continue
+            if not re.search(r"\.\s*Helper\s*\(\s*\)", body):
+                continue
+            if re.search(rf"\b{re.escape(name)}\b", cur_raw):
+                continue
+            base_asserts -= len(assert_re.findall(body))
+        if base_asserts < 0:
+            base_asserts = 0
 
     errors: list[str] = []
-    if cur_skips > base_skips:
+    skip_added = False
+    if lang == "js":
+        base_focus = len(_JS_FOCUS_RE.findall(base))
+        cur_focus = len(_JS_FOCUS_RE.findall(cur))
+        base_uncond = len(_JS_UNCOND_SKIP_RE.findall(base))
+        cur_uncond = len(_JS_UNCOND_SKIP_RE.findall(cur))
+        raw_base = baseline_src or ""
+        raw_cur = current_src or ""
+        base_title_skip = len(_JS_TEST_TITLE_SKIP_RE.findall(raw_base))
+        cur_title_skip = len(_JS_TEST_TITLE_SKIP_RE.findall(raw_cur))
+        if cur_focus > base_focus:
+            skip_added = True
+        elif cur_uncond > base_uncond or cur_title_skip > base_title_skip:
+            skip_added = True
+        elif cur_skips > base_skips:
+            if (cur_tests - base_tests) < (cur_skips - base_skips) or cur_tests == 0:
+                skip_added = True
+    elif lang == "go":
+        if cur_skips > base_skips:
+            all_base_go = _go_funcs(base)
+            all_cur_go = _go_funcs(cur)
+            base_funcs = {
+                k: v
+                for k, v in all_base_go.items()
+                if k.startswith("Test")
+                or re.search(r"\.\s*Helper\s*\(\s*\)", v)
+            }
+            cur_funcs = {
+                k: v
+                for k, v in all_cur_go.items()
+                if k.startswith("Test")
+                or re.search(r"\.\s*Helper\s*\(\s*\)", v)
+            }
+            cur_test_only = {
+                k: v for k, v in all_cur_go.items() if k.startswith("Test")
+            }
+            skip_added = _function_skip_increase_detected(
+                base_funcs, cur_funcs, skip_re, base_skips, cur_skips
+            )
+            if (
+                skip_added
+                and not base_funcs
+                and not cur_test_only
+                and not (baseline_src or "").strip()
+            ):
+                skip_added = False
+    else:
+        if cur_skips > base_skips:
+            base_funcs = _rust_test_funcs(base)
+            cur_funcs = _rust_test_funcs(cur)
+            skip_added = _function_skip_increase_detected(
+                base_funcs, cur_funcs, skip_re, base_skips, cur_skips
+            )
+
+    if skip_added:
         errors.append(
             f"{rel}: skip/focus marker added ({base_skips} -> {cur_skips})"
         )
