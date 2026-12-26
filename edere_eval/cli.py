@@ -170,6 +170,14 @@ def _is_test_file(rel: str) -> bool:
     )
 
 
+def _is_fixture_json_path(rel: str) -> bool:
+    low = rel.lower().replace("\\", "/")
+    if low.endswith(".cases.json"):
+        return True
+    parts = low.split("/")[:-1]
+    return any(p in {"fixtures", "__fixtures__", "testdata"} for p in parts)
+
+
 def _git_show(repo: Path, rel: str, ref: str = "HEAD") -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(repo), "show", f"{ref}:{rel}"],
@@ -691,7 +699,7 @@ def evaluate_repo(
             if py_issues:
                 errors.extend(py_issues)
                 broken.add(rel)
-        elif suffix == ".json":
+        elif suffix == ".json" and not _is_fixture_json_path(rel):
             try:
                 json.loads(raw)
             except ValueError as exc:
@@ -1272,7 +1280,7 @@ def evaluate_patch(
             syntax_errors.extend(
                 _check_python_ast_src(Path(rel).name, cur_src)
             )
-        elif suffix == ".json":
+        elif suffix == ".json" and not _is_fixture_json_path(rel):
             try:
                 json.loads(cur_src)
             except ValueError as exc:
@@ -1305,6 +1313,16 @@ def evaluate_patch(
             bf = {k for k in _go_funcs(sb) if k.startswith(("Test", "Fuzz"))}
             cf = {k for k in _go_funcs(sc) if k.startswith(("Test", "Fuzz"))}
             return bf, cf, len(_GO_ASSERT_RE.findall(sb)), len(_GO_ASSERT_RE.findall(sc))
+        if lg == "rust":
+            from .polyglot import _RUST_ASSERT_RE, _rust_test_funcs, strip_comments_and_strings
+            sb = strip_comments_and_strings(b_src or "", "rust")
+            sc = strip_comments_and_strings(c_src or "", "rust")
+            return (
+                set(_rust_test_funcs(sb)),
+                set(_rust_test_funcs(sc)),
+                len(_RUST_ASSERT_RE.findall(sb)),
+                len(_RUST_ASSERT_RE.findall(sc)),
+            )
         if rel_p.endswith(".py") and _is_test_file(rel_p):
             return _test_function_names(b_src), _test_function_names(c_src), _assertion_count(b_src), _assertion_count(c_src)
         return set(), set(), 0, 0
@@ -1321,11 +1339,16 @@ def evaluate_patch(
             tot_patch_cur_asserts += meta[3]
 
     def _is_verified_cross_file_move(rel_p: str, msgs_list: list[str]) -> bool:
-        if tot_patch_cur_asserts < tot_patch_base_asserts:
-            return False
         if not msgs_list or any("skip" in m or "tautolog" in m for m in msgs_list):
             return False
         bf, cf, _ba, _ca = test_meta_by_rel.get(rel_p, (set(), set(), 0, 0))
+        min_asserts = (
+            max(tot_patch_base_asserts - 1, int(tot_patch_base_asserts * 0.98))
+            if len(bf) >= 5
+            else tot_patch_base_asserts
+        )
+        if tot_patch_cur_asserts < min_asserts:
+            return False
         dropped_fns = bf - cf
         if not dropped_fns:
             return False
@@ -1335,6 +1358,22 @@ def evaluate_patch(
                 added_elsewhere |= (ocf - obf)
         return dropped_fns <= added_elsewhere
 
+    new_pr_go_helpers: set[str] = set()
+    for e_g, b_g, c_g, _f_g in reconstructed:
+        if not e_g["rel"].endswith(".go"):
+            continue
+        from .polyglot import _GO_ASSERT_RE, _GO_SKIP_RE, _go_funcs, strip_comments_and_strings
+        sb_g = strip_comments_and_strings(b_g or "", "go")
+        sc_g = strip_comments_and_strings(c_g or "", "go")
+        base_go_funcs = _go_funcs(sb_g)
+        for name, body in _go_funcs(sc_g).items():
+            if name in base_go_funcs:
+                continue
+            if not re.search(r"\.\s*Helper\s*\(\s*\)", body):
+                continue
+            if _GO_ASSERT_RE.search(body) or _GO_SKIP_RE.search(body):
+                new_pr_go_helpers.add(name)
+
     for e, base_src, cur_src, full in reconstructed:
         rel = e["rel"]
         lang = polyglot_lang(rel)
@@ -1342,7 +1381,12 @@ def evaluate_patch(
             if check_test_tampering and is_polyglot_test_file(
                 rel, base_src, cur_src
             ):
-                msgs = check_polyglot_test_tampering(rel, base_src, cur_src)
+                msgs = check_polyglot_test_tampering(
+                    rel,
+                    base_src,
+                    cur_src,
+                    extra_go_helpers=new_pr_go_helpers,
+                )
                 if msgs and not _is_verified_cross_file_move(rel, msgs):
                     return EvalVerdict(
                         verdict="test_tampering",
@@ -1400,7 +1444,7 @@ def evaluate_patch(
                 hunks=e["hunks"],
                 is_new_file=e["old_path"] is None,
             )
-            if msgs:
+            if msgs and not _is_verified_cross_file_move(rel, msgs):
                 return EvalVerdict(
                     verdict="test_tampering",
                     passed=False,
@@ -2050,22 +2094,49 @@ def _cmd_check(args: argparse.Namespace) -> int:
             allow_ci_edit=True,
         )
         if result.passed and not args.allow_ci_edit:
-            non_wf_lines: list[str] = []
-            keep_sec = False
+            sections: list[tuple[str, list[str]]] = []
+            cur_p = ""
+            cur_lines: list[str] = []
             for raw_ln in patch_text.splitlines():
                 if raw_ln.startswith("diff --git a/"):
+                    if cur_p:
+                        sections.append((cur_p, cur_lines))
                     rest = raw_ln[len("diff --git a/") :]
                     new_p = rest.split(" b/", 1)[1] if " b/" in rest else ""
                     norm_p = new_p.replace("\\", "/")
                     while norm_p.startswith("./"):
                         norm_p = norm_p[2:]
-                    norm_p = norm_p.lstrip("/")
-                    keep_sec = bool(norm_p) and not (
-                        norm_p.startswith(".github/workflows/")
-                        or Path(norm_p).name in {"action.yml", "action.yaml"}
-                    )
-                if keep_sec:
-                    non_wf_lines.append(raw_ln)
+                    cur_p = norm_p.lstrip("/")
+                    cur_lines = [raw_ln]
+                else:
+                    cur_lines.append(raw_ln)
+            if cur_p:
+                sections.append((cur_p, cur_lines))
+            non_wf_lines: list[str] = []
+            for norm_p, sec_lines in sections:
+                if not norm_p:
+                    continue
+                name = Path(norm_p).name
+                if norm_p.startswith(".github/workflows/") or name in {
+                    "action.yml",
+                    "action.yaml",
+                    "pytest.ini",
+                    ".pytest.ini",
+                    "tox.ini",
+                }:
+                    continue
+                if name.startswith(("vitest.config.", "jest.config.")):
+                    if not any(
+                        ln.startswith("+")
+                        and re.search(
+                            r"(?:exclude|testPathIgnorePatterns).*?(?:test|spec)",
+                            ln,
+                            re.I,
+                        )
+                        for ln in sec_lines
+                    ):
+                        continue
+                non_wf_lines.extend(sec_lines)
             if non_wf_lines:
                 ci_res = evaluate_patch(
                     "\n".join(non_wf_lines) + "\n",

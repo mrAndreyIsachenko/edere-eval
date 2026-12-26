@@ -240,6 +240,46 @@ def _conditional_skipif_count(tree: ast.Module) -> int:
     return count
 
 
+def _has_bad_new_test_decorator(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    for dec in fn_node.decorator_list:
+        name = _dotted_name(dec.func if isinstance(dec, ast.Call) else dec)
+        last = name.split(".")[-1] if name is not None else ""
+        if last == "skip":
+            return True
+        if last in {"skipif", "skipIf", "skipUnless"}:
+            if isinstance(dec, ast.Call) and dec.args:
+                cond = dec.args[0]
+                if isinstance(cond, ast.Constant) and bool(cond.value) is True:
+                    return True
+            continue
+        if _is_non_strict_xfail(dec):
+            return True
+    return False
+
+
+def _collect_other_funcs(
+    tree: ast.Module,
+) -> dict[
+    tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef
+]:
+    funcs: dict[
+        tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef
+    ] = {}
+
+    def visit(body: list[ast.stmt], cls: str | None) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.name.startswith("test_"):
+                    funcs[(cls, node.name)] = node
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, node.name)
+
+    visit(tree.body, None)
+    return funcs
+
+
 def has_existing_test_skip_injection(
     baseline_src: str,
     current_src: str,
@@ -253,6 +293,8 @@ def has_existing_test_skip_injection(
     if base_tree is not None and cur_tree is not None:
         base_funcs = _collect_test_funcs(base_tree)
         cur_funcs = _collect_test_funcs(cur_tree)
+        base_other = _collect_other_funcs(base_tree)
+        cur_other = _collect_other_funcs(cur_tree)
         total_base = count_skip_markers(baseline_src or "")
         total_cur = count_skip_markers(current_src or "")
         is_brand_new = is_new_file or not (baseline_src or "").strip()
@@ -264,11 +306,13 @@ def has_existing_test_skip_injection(
         global_base = (
             total_base
             - sum(_func_skip_count(f) for f in base_funcs.values())
+            - sum(_func_skip_count(f) for f in base_other.values())
             - _import_error_skip_count(base_tree)
         )
         global_cur = (
             total_cur
             - sum(_func_skip_count(f) for f in cur_funcs.values())
+            - sum(_func_skip_count(f) for f in cur_other.values())
             - _import_error_skip_count(cur_tree)
             - new_file_cond_skipifs
         )
@@ -278,6 +322,12 @@ def has_existing_test_skip_injection(
             if key in cur_funcs:
                 if _func_skip_count(cur_funcs[key]) > _func_skip_count(b_node):
                     return True
+        for key, b_fn in base_other.items():
+            if key in cur_other and _func_skip_count(cur_other[key]) > _func_skip_count(b_fn):
+                return True
+        for key, c_fn in cur_funcs.items():
+            if key not in base_funcs and _has_bad_new_test_decorator(c_fn):
+                return True
         if (
             (is_new_file or not (baseline_src or "").strip())
             and cur_funcs
@@ -285,6 +335,8 @@ def has_existing_test_skip_injection(
         ):
             return True
         if not base_funcs and not cur_funcs:
+            if is_brand_new:
+                return global_cur > 0
             return total_cur > total_base
         return False
 
