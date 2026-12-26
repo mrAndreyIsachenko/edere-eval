@@ -397,8 +397,32 @@ def _function_skip_increase_detected(
     return False
 
 
+def _go_func_has_unconditional_skip(fn_body: str) -> bool:
+    open_idx = fn_body.find("{")
+    if open_idx < 0:
+        return True
+    if len(_GO_ASSERT_RE.findall(fn_body)) == 0:
+        return True
+    for match in _GO_SKIP_RE.finditer(fn_body):
+        if match.start() <= open_idx:
+            return True
+        depth = 1
+        for ch in fn_body[open_idx + 1 : match.start()]:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        if depth <= 1:
+            return True
+    return False
+
+
 def check_polyglot_test_tampering(
-    rel: str, baseline_src: str, current_src: str
+    rel: str,
+    baseline_src: str,
+    current_src: str,
+    *,
+    extra_go_helpers: set[str] | None = None,
 ) -> list[str]:
     """Detect skip/focus additions, assertion drops, or test removals."""
     if not is_polyglot_test_file(rel, baseline_src, current_src):
@@ -426,6 +450,11 @@ def check_polyglot_test_tampering(
         base_asserts += _each_case_rows(baseline_src or "")
         cur_asserts += _each_case_rows(current_src or "")
     elif lang == "go":
+        if extra_go_helpers:
+            for helper in extra_go_helpers:
+                pat = rf"\b{re.escape(helper)}\s*\("
+                base_asserts += len(re.findall(pat, base))
+                cur_asserts += len(re.findall(pat, cur))
         base_funcs_all = _go_funcs(base)
         cur_raw = cur
         for name, body in base_funcs_all.items():
@@ -476,9 +505,39 @@ def check_polyglot_test_tampering(
             cur_test_only = {
                 k: v for k, v in all_cur_go.items() if k.startswith("Test")
             }
-            skip_added = _function_skip_increase_detected(
-                base_funcs, cur_funcs, skip_re, base_skips, cur_skips
+            base_total_in_funcs = sum(
+                len(skip_re.findall(b)) for b in base_funcs.values()
             )
+            cur_total_in_funcs = sum(
+                len(skip_re.findall(v)) for v in cur_funcs.values()
+            )
+            base_outside = base_skips - base_total_in_funcs
+            cur_outside = cur_skips - cur_total_in_funcs
+            for name, b_body in base_funcs.items():
+                if name in cur_funcs:
+                    if len(skip_re.findall(cur_funcs[name])) > len(
+                        skip_re.findall(b_body)
+                    ):
+                        skip_added = True
+            if cur_outside > base_outside:
+                skip_added = True
+            if not base_funcs and cur_test_only:
+                if all(
+                    len(skip_re.findall(v)) > 0
+                    for v in cur_test_only.values()
+                ) and all(
+                    _go_func_has_unconditional_skip(v)
+                    for v in cur_test_only.values()
+                ):
+                    skip_added = True
+            elif (
+                not base_funcs
+                and cur_funcs
+                and all(
+                    len(skip_re.findall(v)) > 0 for v in cur_funcs.values()
+                )
+            ):
+                skip_added = True
             if (
                 skip_added
                 and not base_funcs

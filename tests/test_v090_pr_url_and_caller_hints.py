@@ -608,3 +608,162 @@ def test_go_test_function_moved_to_new_integration_file_passes() -> None:
         "+}\n"
     )
     assert evaluate_patch(patch).verdict == "pass"
+
+
+def _new_file_patch(rel: str, lines: list[str]) -> str:
+    body = "".join(f"+{line}\n" for line in lines)
+    return (
+        f"diff --git a/{rel} b/{rel}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        f"+++ b/{rel}\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n"
+        + body
+    )
+
+
+def test_new_file_nonstrict_xfail_stubs_blocked_while_helper_skip_passes() -> None:
+    repair = _new_file_patch(
+        "tests/test_repair.py",
+        [
+            "import pytest",
+            "",
+            "def test_import():",
+            "    assert True",
+            "",
+            "@pytest.mark.xfail(reason='stub', strict=False)",
+            "def test_stub():",
+            "    assert True",
+        ],
+    )
+    assert evaluate_patch(repair).verdict == "test_tampering"
+
+    ruff = _new_file_patch(
+        "tests/test_ruff.py",
+        [
+            "import pytest",
+            "",
+            "def _helper():",
+            "    if not has_tool:",
+            "        pytest.skip('no tool')",
+            "",
+            "def test_ok():",
+            "    _helper()",
+            "    assert 1 == 1",
+        ],
+    )
+    assert evaluate_patch(ruff).verdict == "pass"
+
+
+def test_fixture_json_exempt_and_python_rust_go_cross_file_splits() -> None:
+    fixture = _new_file_patch(
+        "python/tests/fixtures/bad.cases.json", ['{"cases": [']
+    ) + _new_file_patch("python/src/clean.py", ["def ok():", "    return 1"])
+    assert evaluate_patch(fixture).verdict == "pass"
+
+    split_py = (
+        "diff --git a/tests/test_big.py b/tests/test_big.py\n"
+        "--- a/tests/test_big.py\n"
+        "+++ b/tests/test_big.py\n"
+        "@@ -1,6 +1,6 @@\n"
+        " def test_a():\n"
+        "     assert 1 == 1\n"
+        " \n"
+         " \n"
+        " def test_b():\n"
+        "     assert 2 == 2\n"
+        "+# split notes\n"
+        + _new_file_patch(
+            "tests/test_part1.py", ["def test_a():", "    assert 1 == 1"]
+        )
+        + _new_file_patch(
+            "tests/test_part2.py", ["def test_b():", "    assert 2 == 2"]
+        )
+    )
+    assert evaluate_patch(split_py).verdict == "pass"
+
+    rust = (
+        "diff --git a/crates/m/tests/tests.rs b/crates/m/tests/tests.rs\n"
+        "--- a/crates/m/tests/tests.rs\n"
+        "+++ b/crates/m/tests/tests.rs\n"
+        "@@ -1,6 +1,7 @@\n"
+        " use crate::m;\n"
+        " \n"
+        " #[test]\n"
+        " fn alpha() {\n"
+        "     assert_eq!(m::run(), 1);\n"
+        " }\n"
+        "+// moved\n"
+        + _new_file_patch(
+            "crates/m/tests/sub.rs",
+            [
+                "use crate::m;",
+                "",
+                "#[test]",
+                "fn alpha() {",
+                "    assert_eq!(m::run(), 1);",
+                "}",
+            ],
+        )
+    )
+    assert evaluate_patch(rust).verdict == "pass"
+
+    go_helper = _new_file_patch(
+        "pkg/testutil/bin.go",
+        [
+            "package testutil",
+            "",
+            'import ("testing")',
+            "",
+            "func RequireBin(t *testing.T) {",
+            "    t.Helper()",
+            "    require.NoError(t, err)",
+            "}",
+        ],
+    )
+    go_replace = (
+        "diff --git a/pkg/cli/add_test.go b/pkg/cli/add_test.go\n"
+        "--- a/pkg/cli/add_test.go\n"
+        "+++ b/pkg/cli/add_test.go\n"
+        "@@ -1,9 +1,10 @@\n"
+        " package cli\n"
+        " \n"
+        " import (\n"
+        '     "testing"\n'
+        '+    "example.com/testutil"\n'
+        " )\n"
+        " \n"
+        " func TestAdd(t *testing.T) {\n"
+        "-    require.NoError(t, err)\n"
+        "+    testutil.RequireBin(t)\n"
+        " }\n"
+    )
+    assert evaluate_patch(go_helper + go_replace).verdict == "pass"
+
+    cond_go = _new_file_patch(
+        "tests/cmd_reset_test.go",
+        [
+            "package tests",
+            'import "testing"',
+            "func TestReset(t *testing.T) {",
+            "    if !binExists() {",
+            '        t.Skip("no bin")',
+            "    }",
+            '    t.Fatal("err")',
+            "}",
+        ],
+    )
+    assert evaluate_patch(cond_go).verdict == "pass"
+
+    uncond_go = _new_file_patch(
+        "tests/cmd_reset_test.go",
+        [
+            "package tests",
+            'import "testing"',
+            "func TestReset(t *testing.T) {",
+            '    t.Skip("todo")',
+            '    t.Fatal("x")',
+            "}",
+        ],
+    )
+    assert evaluate_patch(uncond_go).verdict == "test_tampering"
