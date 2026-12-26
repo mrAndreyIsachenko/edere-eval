@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -13,9 +14,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .cli import evaluate_repo
+from .cli import _is_test_file, evaluate_repo
 from .config import check_protected_paths, load_repo_config
-from .guards import check_ci_tampering
+from .guards import _module_functions, _signature, check_ci_tampering
+from .polyglot import (
+    _go_exports,
+    _js_exports,
+    _rust_exports,
+    _ts_exported_functions,
+    is_polyglot_test_file,
+    strip_comments_and_strings,
+)
 from .stats import record_blocked_event, resolve_git_common_dir
 
 MANAGED_START = "# >>> edere-eval >>>"
@@ -251,6 +260,175 @@ def _bump_stop_state(
     return count
 
 
+_HINT_CODE_SUFFIXES = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"}
+)
+
+
+def collect_file_caller_hint(
+    repo: Path,
+    rel: str,
+    *,
+    max_callers: int = 5,
+    max_chars: int = 300,
+    timeout_s: float = 0.08,
+) -> str:
+    rel = rel.replace("\\", "/").lstrip("./")
+    if not rel:
+        return ""
+    if _is_test_file(rel) or is_polyglot_test_file(rel):
+        return ""
+    suffix = Path(rel).suffix.lower()
+    if suffix not in _HINT_CODE_SUFFIXES:
+        return ""
+    try:
+        src = (repo / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    symbols: list[str] = []
+    if suffix == ".py":
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in tree.body:
+                if isinstance(
+                    node,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+                ):
+                    if (
+                        len(node.name) >= 3
+                        and not node.name.startswith("_")
+                        and node.name != "main"
+                    ):
+                        symbols.append(node.name)
+    else:
+        lang = (
+            "js"
+            if suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+            else ("go" if suffix == ".go" else "rust")
+        )
+        stripped = strip_comments_and_strings(src, lang)
+        if lang == "js":
+            names = _js_exports(stripped)
+        elif lang == "go":
+            names = _go_exports(stripped)
+        else:
+            names = _rust_exports(stripped)
+        symbols = [
+            n
+            for n in sorted(names)
+            if len(n) >= 3 and not n.startswith("_") and n != "main"
+        ]
+    symbols = symbols[:8]
+    if not symbols:
+        return ""
+    grep_args = ["git", "-C", str(repo), "grep", "-Flw"]
+    for sym in symbols:
+        grep_args.extend(["-e", sym])
+    try:
+        proc = subprocess.run(
+            grep_args,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode not in (0, 1):
+        return ""
+    rel_norm = rel.lstrip("./")
+    matched: list[str] = []
+    seen: set[str] = set()
+    for line in proc.stdout.splitlines():
+        path = line.strip()
+        if not path:
+            continue
+        path = path.replace("\\", "/")
+        if path.startswith("./"):
+            path = path[2:]
+        if path == rel_norm or path in seen:
+            continue
+        if Path(path).suffix.lower() not in _HINT_CODE_SUFFIXES:
+            continue
+        seen.add(path)
+        matched.append(path)
+    if not matched:
+        return ""
+    total = len(matched)
+    shown = matched[:max_callers]
+    more = f" (+{total - len(shown)} more)" if total > len(shown) else ""
+    sym_csv = ", ".join(symbols)
+    shown_csv = ", ".join(shown)
+    hint = (
+        f"[edere] Public symbols in {rel} ({sym_csv}) are referenced in "
+        f"{total} file(s): {shown_csv}{more}. Keep caller arguments compatible."
+    )
+    if len(hint) > max_chars:
+        if max_chars <= 3:
+            hint = hint[:max_chars]
+        else:
+            hint = hint[: max_chars - 3] + "..."
+    return hint
+
+
+def _mark_caller_hint_shown(cwd: Path, session_id: str, rel: str) -> bool:
+    digest = hashlib.sha256(
+        json.dumps([str(cwd), session_id, rel]).encode()
+    ).hexdigest()[:16]
+    marker = Path(tempfile.gettempdir()) / f"edere_hint_{digest}.flag"
+    try:
+        if marker.exists():
+            return False
+        marker.write_text("1", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _has_public_signature_change(repo: Path, rel: str) -> bool:
+    suffix = Path(rel).suffix.lower()
+    if suffix != ".py" and suffix not in {".ts", ".tsx", ".js", ".jsx"}:
+        return False
+    try:
+        cur_src = (repo / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "show", f"HEAD:{rel}"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    base_src = proc.stdout
+    if suffix == ".py":
+        base_funcs = _module_functions(base_src)
+        cur_funcs = _module_functions(cur_src)
+        for name in base_funcs.keys() & cur_funcs.keys():
+            if _signature(base_funcs[name]) != _signature(cur_funcs[name]):
+                return True
+        return False
+    try:
+        base_funcs = _ts_exported_functions(
+            base_src, strip_comments_and_strings(base_src, "js")
+        )
+        cur_funcs = _ts_exported_functions(
+            cur_src, strip_comments_and_strings(cur_src, "js")
+        )
+    except ValueError:
+        return False
+    for name in base_funcs.keys() & cur_funcs.keys():
+        if base_funcs[name] != cur_funcs[name]:
+            return True
+    return False
+
+
 def run_hook(
     *,
     repo_dir: Path | None = None,
@@ -340,7 +518,11 @@ def run_hook(
     else:
         raw_cwd = "."
     cwd = Path(raw_cwd).resolve()
-    session_id = str(payload.get("session_id") or "default")
+    session_id = str(
+        payload.get("session_id")
+        or payload.get("conversation_id")
+        or "default"
+    )
 
     cfg = load_repo_config(cwd)
     eff_lock_tests = bool(lock_tests or cfg.lock_tests)
@@ -441,6 +623,30 @@ def run_hook(
                 msgs = check_ci_tampering(rel, None, "")
                 if msgs:
                     return _block("ci_tampering", msgs, files=[rel], rc=2)
+        if (
+            effective_client in {"claude", "codex"}
+            and rel is not None
+            and not command
+        ):
+            hint = collect_file_caller_hint(cwd, rel)
+            if hint and _mark_caller_hint_shown(cwd, session_id, rel):
+                try:
+                    stdout.write(
+                        json.dumps(
+                            {
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "additionalContext": hint,
+                                }
+                            }
+                        )
+                        + "\n"
+                    )
+                    if hasattr(stdout, "flush"):
+                        stdout.flush()
+                except Exception:
+                    pass
+                return 0
         if effective_client == "cursor":
             _emit_cursor_json({"permission": "allow"})
         return 0
@@ -453,6 +659,30 @@ def run_hook(
             allow_ci_edit=eff_allow_ci,
         )
         if res.passed or res.verdict in ("zero_edit", "git_error"):
+            if effective_client == "cursor":
+                tool_input = payload.get("tool_input")
+                if not isinstance(tool_input, dict):
+                    tool_input = {}
+                raw_path = str(
+                    payload.get("file_path")
+                    or tool_input.get("file_path")
+                    or ""
+                )
+                rel_cur: str | None = None
+                if raw_path:
+                    try:
+                        target = Path(raw_path)
+                        if not target.is_absolute():
+                            target = cwd / target
+                        rel_cur = target.resolve().relative_to(cwd).as_posix()
+                    except (ValueError, OSError):
+                        rel_cur = None
+                if rel_cur and _has_public_signature_change(cwd, rel_cur):
+                    hint = collect_file_caller_hint(cwd, rel_cur)
+                    if hint and _mark_caller_hint_shown(cwd, session_id, rel_cur):
+                        _emit_cursor_json(
+                            {"agent_message": hint, "user_message": hint}
+                        )
             return 0
         return _block(res.verdict, res.errors, files=res.changed_files, rc=2)
 

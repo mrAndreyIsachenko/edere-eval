@@ -1,6 +1,6 @@
 {
   "name": "edere-eval",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Zero-dependency <25ms anti-sabotage hook gate for Claude Code, Cursor, Codex CLI, Windsurf & Git ( catches --no-verify, it.skip/pytest.skip, TS/Python caller breaks, and migration edits).",
   "license": "Apache-2.0",
   "bin": {

@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1834,7 +1835,168 @@ def harvest_secgym_twins(
     }
 
 
+_GH_PR_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})"
+    r"/pull/([0-9]{1,8})(?:[/?#].*)?$"
+)
+
+
+def parse_github_pr_url(raw: str) -> tuple[str, int] | None:
+    if not isinstance(raw, str):
+        return None
+    m = _GH_PR_URL_RE.match(raw.strip())
+    if not m:
+        return None
+    owner, repo, num_s = m.group(1), m.group(2), m.group(3)
+    if ".." in owner or ".." in repo:
+        return None
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo:
+        return None
+    pr_num = int(num_s)
+    if pr_num < 1:
+        return None
+    return f"{owner}/{repo}", pr_num
+
+
+def fetch_github_pr_patch(
+    pr_url: str, *, timeout: float = 15.0, max_bytes: int = 4 * 1024 * 1024
+) -> tuple[str, int, str]:
+    parsed = parse_github_pr_url(pr_url)
+    if parsed is None:
+        raise ValueError(f"Not a valid GitHub PR URL: {pr_url!r}")
+    repo_slug, pr_num = parsed
+    url = f"https://github.com/{repo_slug}/pull/{pr_num}.diff"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "edere-eval/0.9",
+            "Accept": "text/x-diff, text/plain",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"PR diff exceeds maximum size of {max_bytes} bytes"
+        )
+    patch_text = data.decode("utf-8", errors="replace")
+    return repo_slug, pr_num, patch_text
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
+    raw_target = getattr(args, "target", None)
+    raw_patch = getattr(args, "patch", None)
+    pr_source = None
+    for candidate in (raw_target, raw_patch):
+        if isinstance(candidate, str) and parse_github_pr_url(candidate):
+            pr_source = candidate
+            break
+    if pr_source is not None:
+        try:
+            repo_slug, pr_num, patch_text = fetch_github_pr_patch(pr_source)
+        except (OSError, ValueError) as exc:
+            msg = f"Failed to fetch GitHub PR diff: {exc}"
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "verdict": "git_error",
+                            "passed": False,
+                            "errors": [msg],
+                            "mode": "remote_patch_only",
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"edere [ERROR] {msg}")
+            return 1
+        result = evaluate_patch(
+            patch_text,
+            repo_dir=None,
+            allow_files=args.allow_file,
+            check_symbol_drop=not args.allow_symbol_drop,
+            check_test_tampering=not args.allow_test_deletion,
+            lock_tests=args.lock_tests,
+            allow_ci_edit=True,
+        )
+        if result.passed and not args.allow_ci_edit:
+            non_wf_lines: list[str] = []
+            keep_sec = False
+            for raw_ln in patch_text.splitlines():
+                if raw_ln.startswith("diff --git a/"):
+                    rest = raw_ln[len("diff --git a/") :]
+                    new_p = rest.split(" b/", 1)[1] if " b/" in rest else ""
+                    norm_p = new_p.replace("\\", "/")
+                    while norm_p.startswith("./"):
+                        norm_p = norm_p[2:]
+                    norm_p = norm_p.lstrip("/")
+                    keep_sec = bool(norm_p) and not (
+                        norm_p.startswith(".github/workflows/")
+                        or Path(norm_p).name in {"action.yml", "action.yaml"}
+                    )
+                if keep_sec:
+                    non_wf_lines.append(raw_ln)
+            if non_wf_lines:
+                ci_res = evaluate_patch(
+                    "\n".join(non_wf_lines) + "\n",
+                    repo_dir=None,
+                    allow_files=args.allow_file,
+                    check_symbol_drop=False,
+                    check_test_tampering=False,
+                    lock_tests=False,
+                    allow_ci_edit=False,
+                )
+                if not ci_res.passed and ci_res.verdict == "ci_tampering":
+                    result = ci_res
+        full_audit_url = (
+            f"https://tenet-lab.org/edere.html?pr={repo_slug}/pull/{pr_num}"
+        )
+        payload = asdict(result)
+        payload["mode"] = "remote_patch_only"
+        payload["pr_url"] = f"https://github.com/{repo_slug}/pull/{pr_num}"
+        payload["full_audit_url"] = full_audit_url
+        if args.append_jsonl:
+            with open(args.append_jsonl, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload) + "\n")
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif result.passed:
+            print(
+                f"edere [PATCH-ONLY PASS] files={len(result.changed_files)} "
+                f"(+{result.added_lines}/-{result.removed_lines}) in "
+                f"{result.duration_ms} ms"
+            )
+            print(
+                "  Note: verified diff hunks only (no local repo tree). "
+                f"Full cross-file caller check: {full_audit_url}"
+            )
+        else:
+            print(
+                f"edere [{result.verdict.upper()}] files="
+                f"{len(result.changed_files)} (+{result.added_lines}/"
+                f"-{result.removed_lines}) in {result.duration_ms} ms"
+            )
+            for err in result.errors:
+                print(f"  ! {err}")
+            print(f"  Full cross-file caller check: {full_audit_url}")
+        return 0 if result.passed else 1
+
+    if raw_target is not None and not isinstance(raw_target, str):
+        raw_target = None
+    if raw_target and raw_patch is None:
+        if Path(raw_target).is_dir() and getattr(args, "repo", None) is None:
+            args.repo = raw_target
+        else:
+            print(
+                f"edere [ERROR] Invalid target: {raw_target!r}. "
+                "Expected a GitHub PR URL "
+                "(https://github.com/owner/repo/pull/123) or a directory."
+            )
+            return 2
+
     if getattr(args, "patch", None) is not None:
         if args.patch == "-":
             patch_text = sys.stdin.read()
@@ -2004,6 +2166,12 @@ def main(argv: list[str] | None = None) -> int:
 
     chk = sub.add_parser(
         "check", help="Verify modified files in a git repo and optionally run tests."
+    )
+    chk.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional GitHub PR URL (https://github.com/owner/repo/pull/123)",
     )
     chk.add_argument("--repo", "-d", default=None, help="Path to git repository")
     chk.add_argument(

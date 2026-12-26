@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edere-eval"
-version = "0.8.0"
+version = "0.9.0"
 description = "Zero-dependency <25ms anti-sabotage hook gate for Claude Code, Cursor, Codex CLI, Windsurf & Git, with TypeScript & Python cross-file caller guard, edere init, edere audit & DPO harvester."
 readme = "README.md"
 license = {text = "Apache-2.0"}
