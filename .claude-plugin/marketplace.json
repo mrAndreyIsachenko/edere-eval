@@ -10,7 +10,7 @@
     {
       "name": "edere-eval",
       "source": "./",
-      "version": "0.8.0",
+      "version": "0.9.0",
       "description": "Deterministic <25ms AST & hook gate catching --no-verify, skipped/weakened tests, cross-file caller breaks (Python & TS), and unauthorized migration edits.",
       "author": {
         "name": "Andrey Isachenko",
