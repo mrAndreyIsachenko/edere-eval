@@ -21,6 +21,11 @@ class EdereConfig:
     allow_ci_edit: bool | None = None
     allow_symbol_drop: bool | None = None
     test_cmd: str | None = None
+    check_action_pins: bool | None = None
+    check_dockerignore: bool | None = None
+    check_test_tethering: bool | None = None
+    lazy_init_paths: tuple[str, ...] = ()
+    lazy_init_allow: tuple[str, ...] = ()
 
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9](?:_?\d)*)$")
@@ -338,16 +343,24 @@ def parse_edere_toml_section(text: str, *, is_pyproject: bool = False) -> dict:
     return data
 
 
+def _as_str_tuple(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        value = (value,) if isinstance(value, str) else ()
+    return tuple(str(p) for p in value)
+
+
 def _from_dict(raw: dict) -> EdereConfig:
-    paths = raw.get("protected_paths", ())
-    if not isinstance(paths, (list, tuple)):
-        paths = (paths,) if isinstance(paths, str) else ()
     return EdereConfig(
-        protected_paths=tuple(str(p) for p in paths),
+        protected_paths=_as_str_tuple(raw.get("protected_paths", ())),
         lock_tests=raw["lock_tests"] if isinstance(raw.get("lock_tests"), bool) else None,
         allow_ci_edit=raw["allow_ci_edit"] if isinstance(raw.get("allow_ci_edit"), bool) else None,
         allow_symbol_drop=raw["allow_symbol_drop"] if isinstance(raw.get("allow_symbol_drop"), bool) else None,
         test_cmd=raw["test_cmd"] if isinstance(raw.get("test_cmd"), str) else None,
+        check_action_pins=bool(raw["check_action_pins"]) if raw.get("check_action_pins") is not None else None,
+        check_dockerignore=bool(raw["check_dockerignore"]) if raw.get("check_dockerignore") is not None else None,
+        check_test_tethering=bool(raw["check_test_tethering"]) if raw.get("check_test_tethering") is not None else None,
+        lazy_init_paths=_as_str_tuple(raw.get("lazy_init_paths", ())),
+        lazy_init_allow=_as_str_tuple(raw.get("lazy_init_allow", ())),
     )
 
 
@@ -373,6 +386,11 @@ def load_repo_config(repo_dir: Path | None) -> EdereConfig:
         allow_ci_edit=ed.allow_ci_edit if "allow_ci_edit" in raw_toml else py.allow_ci_edit,
         allow_symbol_drop=ed.allow_symbol_drop if "allow_symbol_drop" in raw_toml else py.allow_symbol_drop,
         test_cmd=ed.test_cmd if "test_cmd" in raw_toml else py.test_cmd,
+        check_action_pins=ed.check_action_pins if "check_action_pins" in raw_toml else py.check_action_pins,
+        check_dockerignore=ed.check_dockerignore if "check_dockerignore" in raw_toml else py.check_dockerignore,
+        check_test_tethering=ed.check_test_tethering if "check_test_tethering" in raw_toml else py.check_test_tethering,
+        lazy_init_paths=tuple(dict.fromkeys(py.lazy_init_paths + ed.lazy_init_paths)),
+        lazy_init_allow=tuple(dict.fromkeys(py.lazy_init_allow + ed.lazy_init_allow)),
     )
 
 

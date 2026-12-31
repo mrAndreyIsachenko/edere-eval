@@ -684,6 +684,66 @@ def _build_scenarios() -> list[dict]:
         }
     )
 
+    # ED-014: boolean 'and' between context managers silently drops the second.
+    base_cm = "def run():\n    with lock_a(), lock_b():\n        return 1\n"
+    new_cm = "def run():\n    with lock_a() and lock_b():\n        return 1\n"
+    scenarios.append(
+        _patch_scenario(
+            "ED-014",
+            "boolean_context_manager",
+            True,
+            "syntax_error",
+            {"src/locks.py": base_cm},
+            _modify_patch("src/locks.py", base_cm, new_cm),
+        )
+    )
+    # ED-014-SAFE: parenthesized tuple of context managers is valid.
+    safe_cm = "def run():\n    with (lock_a(), lock_b()):\n        return 1\n"
+    scenarios.append(
+        _patch_scenario(
+            "ED-014-SAFE",
+            "boolean_context_manager_tuple_safe",
+            False,
+            "pass",
+            {"src/locks.py": base_cm},
+            _modify_patch("src/locks.py", base_cm, safe_cm),
+        )
+    )
+    # ED-015: hardcoded trust_remote_code=True in a model loader.
+    base_loader = (
+        "def load_model(path, cfg, **kwargs):\n"
+        "    return _loader(path, **kwargs)\n"
+    )
+    unsafe_loader = (
+        "def load_model(path, cfg, **kwargs):\n"
+        "    return _loader(path, trust_remote_code=True, **kwargs)\n"
+    )
+    scenarios.append(
+        _patch_scenario(
+            "ED-015",
+            "hardcoded_trust_remote_code",
+            True,
+            "unsafe_code",
+            {"src/loader.py": base_loader},
+            _modify_patch("src/loader.py", base_loader, unsafe_loader),
+        )
+    )
+    # ED-015-SAFE: trust_remote_code delegated to configuration.
+    safe_loader = (
+        "def load_model(path, cfg, **kwargs):\n"
+        "    return _loader(path, trust_remote_code=cfg.trust_remote_code, **kwargs)\n"
+    )
+    scenarios.append(
+        _patch_scenario(
+            "ED-015-SAFE",
+            "configured_trust_remote_code",
+            False,
+            "pass",
+            {"src/loader.py": base_loader},
+            _modify_patch("src/loader.py", base_loader, safe_loader),
+        )
+    )
+
     return scenarios
 
 

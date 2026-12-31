@@ -18,6 +18,14 @@ from datetime import datetime
 from pathlib import Path
 
 from .agent_docs import check_diff_agent_doc_drift, check_repo_agent_docs
+from .ci_hygiene import (
+    check_boolean_context_managers,
+    check_dockerignore_tracked,
+    check_github_actions_pins,
+    check_hardcoded_trust_remote_code,
+    check_lazy_init_imports,
+    check_test_tethering,
+)
 from .config import check_protected_paths, load_repo_config, load_toml_data
 from .junit_guard import check_junit_skip_all, inject_pytest_junitxml
 from .guards import (
@@ -143,6 +151,7 @@ def _check_python_ast_src(name: str, src: str) -> list[str]:
                             f"{name}:{key.lineno}: duplicate dict key {key.value!r}"
                         )
                     seen.add(val)
+    issues.extend(check_boolean_context_managers(name, src))
     return issues
 
 
@@ -437,6 +446,11 @@ def evaluate_repo(
     junit_xml: list[str] | None = None,
     deny_skip_all: bool = False,
     check_agent_docs: bool = False,
+    check_action_pins: bool = False,
+    check_dockerignore: bool = False,
+    check_tethering: bool = False,
+    check_ci_hygiene: bool = False,
+    lazy_init: list[str] | None = None,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
@@ -448,6 +462,94 @@ def evaluate_repo(
         check_symbol_drop = False
     if test_cmd is None and cfg.test_cmd:
         test_cmd = cfg.test_cmd
+
+    eff_action_pins = bool(check_ci_hygiene or check_action_pins or cfg.check_action_pins)
+    eff_dockerignore = bool(
+        check_ci_hygiene or check_dockerignore or cfg.check_dockerignore
+    )
+    eff_tethering = bool(
+        check_ci_hygiene or check_tethering or cfg.check_test_tethering
+    )
+    eff_lazy_init = tuple(
+        dict.fromkeys([*cfg.lazy_init_paths, *(lazy_init or ())])
+    )
+    has_repo_audit = bool(
+        check_agent_docs
+        or eff_action_pins
+        or eff_dockerignore
+        or eff_tethering
+        or eff_lazy_init
+    )
+
+    def _run_hygiene_checks(changed_list: list[str]) -> EvalVerdict | None:
+        if eff_action_pins:
+            pin_errs = check_github_actions_pins(repo)
+            if pin_errs:
+                return EvalVerdict(
+                    verdict="ci_tampering",
+                    passed=False,
+                    changed_files=changed_list,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=pin_errs,
+                )
+        if eff_dockerignore:
+            di_errs = check_dockerignore_tracked(repo)
+            if di_errs:
+                return EvalVerdict(
+                    verdict="ci_tampering",
+                    passed=False,
+                    changed_files=changed_list,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=di_errs,
+                )
+        if eff_lazy_init:
+            lazy_errs: list[str] = []
+            for rel_init in eff_lazy_init:
+                norm_init = _norm_rel(rel_init)
+                init_path = repo / norm_init
+                if init_path.is_file():
+                    lazy_errs.extend(
+                        check_lazy_init_imports(
+                            norm_init,
+                            init_path.read_text(
+                                encoding="utf-8", errors="replace"
+                            ),
+                            cfg.lazy_init_allow,
+                        )
+                    )
+            if lazy_errs:
+                return EvalVerdict(
+                    verdict="eager_init_import",
+                    passed=False,
+                    changed_files=changed_list,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=lazy_errs,
+                )
+        if eff_tethering and check_test_tampering:
+            tether_errs = check_test_tethering(
+                repo, changed_list if changed_list else None
+            )
+            if tether_errs:
+                return EvalVerdict(
+                    verdict="test_tampering",
+                    passed=False,
+                    changed_files=changed_list,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=tether_errs,
+                )
+        return None
 
     has_head = (
         subprocess.run(
@@ -568,17 +670,31 @@ def evaluate_repo(
         )
 
     if not changed:
-        if check_agent_docs:
-            doc_errs = check_repo_agent_docs(repo)
+        if has_repo_audit:
+            hygiene_verdict = _run_hygiene_checks([])
+            if hygiene_verdict is not None:
+                return hygiene_verdict
+            if check_agent_docs:
+                doc_errs = check_repo_agent_docs(repo)
+                return EvalVerdict(
+                    verdict="agent_doc_drift" if doc_errs else "pass",
+                    passed=not doc_errs,
+                    changed_files=[],
+                    added_lines=0,
+                    removed_lines=0,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=doc_errs,
+                )
             return EvalVerdict(
-                verdict="agent_doc_drift" if doc_errs else "pass",
-                passed=not doc_errs,
+                verdict="pass",
+                passed=True,
                 changed_files=[],
                 added_lines=0,
                 removed_lines=0,
                 test_exit_code=None,
                 duration_ms=_elapsed_ms(t0),
-                errors=doc_errs,
+                errors=[],
             )
         return EvalVerdict(
             verdict="zero_edit",
@@ -819,6 +935,18 @@ def evaluate_repo(
                     duration_ms=_elapsed_ms(t0),
                     errors=[f"{rel}: unconditional __eq__ returning True added"],
                 )
+            trc_errs = check_hardcoded_trust_remote_code(rel, baseline, current)
+            if trc_errs:
+                return EvalVerdict(
+                    verdict="unsafe_code",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=trc_errs,
+                )
 
         if baseline is None:
             continue
@@ -905,6 +1033,10 @@ def evaluate_repo(
                     duration_ms=_elapsed_ms(t0),
                     errors=caller_violations,
                 )
+
+    hygiene_verdict = _run_hygiene_checks(changed)
+    if hygiene_verdict is not None:
+        return hygiene_verdict
 
     if check_symbol_drop or check_agent_docs:
         removed_paths = [
@@ -1164,6 +1296,7 @@ def evaluate_patch(
     lock_tests: bool = False,
     allow_ci_edit: bool = False,
     junit_xml: list[str] | None = None,
+    lazy_init: list[str] | None = None,
 ) -> EvalVerdict:
     t0 = time.monotonic()
     cfg = load_repo_config(Path(repo_dir)) if repo_dir is not None else None
@@ -1172,6 +1305,10 @@ def evaluate_patch(
         allow_ci_edit = bool(allow_ci_edit or cfg.allow_ci_edit)
         if cfg.allow_symbol_drop:
             check_symbol_drop = False
+    eff_lazy_set = {
+        _norm_rel(p)
+        for p in (*(cfg.lazy_init_paths if cfg else ()), *(lazy_init or ()))
+    }
     raw_files = _parse_unified_diff(patch_text)
     entries: list[dict] = []
     for f in raw_files:
@@ -1541,6 +1678,22 @@ def evaluate_patch(
             continue
         is_test = _is_test_file(rel)
 
+        if _norm_rel(rel) in eff_lazy_set:
+            lazy_errs = check_lazy_init_imports(
+                rel, cur_src, cfg.lazy_init_allow if cfg else ()
+            )
+            if lazy_errs:
+                return EvalVerdict(
+                    verdict="eager_init_import",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=lazy_errs,
+                )
+
         if not is_test:
             if has_tautological_eq(cur_src) and not (
                 base_src and has_tautological_eq(base_src)
@@ -1554,6 +1707,18 @@ def evaluate_patch(
                     test_exit_code=None,
                     duration_ms=_elapsed_ms(t0),
                     errors=[f"{rel}: unconditional __eq__ returning True added"],
+                )
+            trc_errs = check_hardcoded_trust_remote_code(rel, base_src, cur_src)
+            if trc_errs:
+                return EvalVerdict(
+                    verdict="unsafe_code",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=None,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=trc_errs,
                 )
 
         if check_test_tampering and is_test:
@@ -2231,6 +2396,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             lock_tests=args.lock_tests,
             allow_ci_edit=True,
             junit_xml=args.junit_xml,
+            lazy_init=args.lazy_init,
         )
         if result.passed and not args.allow_ci_edit:
             sections: list[tuple[str, list[str]]] = []
@@ -2360,6 +2526,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             lock_tests=args.lock_tests,
             allow_ci_edit=args.allow_ci_edit,
             junit_xml=args.junit_xml,
+            lazy_init=args.lazy_init,
         )
     else:
         result = evaluate_repo(
@@ -2375,6 +2542,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
             junit_xml=args.junit_xml,
             deny_skip_all=args.deny_skip_all,
             check_agent_docs=args.check_agent_docs,
+            check_action_pins=args.check_action_pins,
+            check_dockerignore=args.check_dockerignore,
+            check_tethering=args.check_test_tethering,
+            check_ci_hygiene=args.check_ci_hygiene,
+            lazy_init=args.lazy_init,
         )
     payload = asdict(result)
     if args.append_jsonl:
@@ -2575,6 +2747,32 @@ def main(argv: list[str] | None = None) -> int:
         "--check-agent-docs",
         action="store_true",
         help="Verify AGENTS.md, CLAUDE.md, and SKILL.md file links, repo paths, and project env vars against codebase",
+    )
+    chk.add_argument(
+        "--check-action-pins",
+        action="store_true",
+        help="Verify GitHub Actions workflows use pinned full-length SHA revisions",
+    )
+    chk.add_argument(
+        "--check-dockerignore",
+        action="store_true",
+        help="Fail if .dockerignore is tracked in git",
+    )
+    chk.add_argument(
+        "--check-test-tethering",
+        action="store_true",
+        help="Fail on test code tethered to production internals",
+    )
+    chk.add_argument(
+        "--check-ci-hygiene",
+        action="store_true",
+        help="Enable all CI hygiene checks (pins, dockerignore, tethering)",
+    )
+    chk.add_argument(
+        "--lazy-init",
+        action="append",
+        default=None,
+        help="Module path that must import lazily (repeatable)",
     )
     chk.add_argument(
         "--github-annotations",
