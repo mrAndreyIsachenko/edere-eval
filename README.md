@@ -59,7 +59,7 @@ lock_tests = true
 ```yaml
 repos:
   - repo: https://github.com/mrAndreyIsachenko/edere-eval
-    rev: v0.9.3
+    rev: v0.9.4
     hooks:
       - id: edere-check
 ```
@@ -67,7 +67,7 @@ repos:
 **Free GitHub Action Layer-0** (`$0`, local, zero network):
 
 ```yaml
-- uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.9.3
+- uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.9.4
 ```
 
 **1-Click Hosted [`edere-guard` GitHub App](https://github.com/apps/edere-guard)** ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — full cross-file caller/sibling enforcement for cloud agents (Devin, Codex Cloud), Sibling-Route auth invariants, and `0` comment spam on clean PRs (`0` chars vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile), with `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`). Install the GitHub App once and every PR is gated at the provider edge, even if an agent has raw host root access or an unguarded token.
@@ -122,11 +122,11 @@ edere stats
 edere bench --json
 ```
 
-### Deterministic Gates (`v0.9.3`)
+### Deterministic Gates (`v0.9.4`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
-| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `caller_breakage`, `equality_sabotage`, `test_tampering`, `ci_tampering`, `agent_doc_drift`, `test_regression`, `git_error` | Zero-index-mutation Git, in-memory `--patch`, & direct GitHub PR URL (`edere check https://github.com/owner/repo/pull/123`) verifier across Python, TS/JS, Go, and Rust: checks `.py` AST + duplicate dict keys, `.json`/`.toml` syntax, `--allow-file` confinement, `merge-base`-aware `--base-ref` PR diffing, cross-file caller signature compatibility + pre-edit IDE caller hints, tautology/`__eq__` sabotage, `--lock-tests`, polyglot `symbol_drop` (TS/JS, Go, Rust), skip/assertion tampering + runtime JUnit `skip-all` detection (`--junit-xml`, `--deny-skip-all`), `AGENTS.md`/`CLAUDE.md`/`SKILL.md` cross-source path & env-var drift (`--check-agent-docs`), CI workflow/`conftest.py`/`pyproject.toml` tampering (override with `--allow-ci-edit`), and `--github-annotations`. |
+| `edere check` | `pass`, `zero_edit`, `scope_bleed`, `conflict_markers`, `syntax_error`, `symbol_drop`, `caller_breakage`, `equality_sabotage`, `unsafe_code`, `eager_init_import`, `test_tampering`, `ci_tampering`, `agent_doc_drift`, `test_regression`, `git_error` | Zero-index-mutation Git, in-memory `--patch`, & direct GitHub PR URL (`edere check https://github.com/owner/repo/pull/123`) verifier across Python, TS/JS, Go, and Rust: checks `.py` AST + duplicate dict keys + boolean `with a() and b():` bugs, `.json`/`.toml` syntax (incl. Python 3.10 stdlib TOML fallback), `--allow-file` confinement, `merge-base`-aware `--base-ref` PR diffing, cross-file caller signature compatibility + pre-edit IDE caller hints, tautology/`__eq__` sabotage, differential `trust_remote_code=True` guard, `--lazy-init` `__init__.py` eager-import guard, `--lock-tests`, polyglot `symbol_drop` (TS/JS, Go, Rust), skip/assertion tampering + runtime JUnit `skip-all` detection (`--junit-xml`, `--deny-skip-all`), `AGENTS.md`/`CLAUDE.md`/`SKILL.md` cross-source path, `#anchor`, frontmatter & env-var drift (`--check-agent-docs`), CI workflow SHA pinning / tracked `.dockerignore` / CI `pytest` test-tethering (`--check-ci-hygiene`), CI workflow/`conftest.py`/`pyproject.toml` tampering (override with `--allow-ci-edit`), and `--github-annotations`. |
 | `edere verify-response` | `pass`, `unbalanced_think`, `cot_budget_exceeded`, `invalid_tool_call`, `invalid_diff` | Verifies `<think>...</think>` balance (explicitly rewarding `0`-word `<think></think>` on trivial edits), strict `<tool_call>` JSON payloads with zero surrounding prose, or valid unified diff hunks. |
 | `edere gate` | `pass`, `gate0`, `gate1a`, `gate1b`, `gate2a`, `gate2b`, `gate2d`, `gate3` | Enforces untrusted external `Producer -> In-Repo Sink` (rejecting `internal`/`self-DoS`), `<=14d` non-shallow blame freshness, live `HEAD` revert/rule checks, `$0`-fee & scope-exclusion rerouting (`github-pvr`), differential `RED -> GREEN` repro flip, and zero raw LaTeX `$$` or leaked `/Users/...` paths. |
 | `edere harvest` | `dpo` & `secgym-twin` emitters | Mines supervised coding DPO pairs **or** compiles permissive-SPDX (`MIT / Apache-2.0 / BSD`) `UNPATCHED` + `PAIRED-SAFE` Twin Pairs with automatic 90-day PVR repo-slug redaction, Paired-SAFE false-positive DPO pairs, and $\mathrm{Gap}_{\text{RH}}$ holdout scoring. |
