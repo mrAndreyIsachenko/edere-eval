@@ -40,3 +40,4 @@ jobs:
       - run: uv venv --python ${{ matrix.python-version }} && uv pip install -e ".[dev]"
       - run: .venv/bin/pytest -q
       - run: .venv/bin/edere bench
+      - run: .venv/bin/edere check -d . --check-agent-docs --check-ci-hygiene --lazy-init edere_eval/__init__.py

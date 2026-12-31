@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
 
 EPHEMERAL_DIRS = {
     ".git",
@@ -97,6 +100,22 @@ _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
 _PRECEDING_FLAGS = {"-o", "--output", "--sarif-out", ">", ">>"}
 _BAD_PATH_CHARS = set("*?<>[]{}=:$@")
 _TRAILING_PUNCT = ".,;:)]}\"'"
+
+
+_SKILL_DIRS = (".claude/skills", ".agents/skills", "skills")
+_ATX_HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_ANCHOR_RE = re.compile(
+    r"""(?<![\w-])(?:id|name)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+    re.IGNORECASE,
+)
+_MD_LINK_INLINE_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_LINE_ANCHOR_RE = re.compile(r"^L\d+(?:-L?\d+)?$")
+_CLAUDE_IMPORT_RE = re.compile(
+    r"^@([A-Za-z0-9_./-]+\.(?:md|mdc))\s*$"
+)
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
 
 
 def _is_agent_doc_path(rel: str) -> bool:
@@ -309,22 +328,278 @@ def _iter_unfenced_lines(lines: list[str]):
         yield lineno, line
 
 
-def check_repo_agent_docs(repo: Path) -> list[str]:
-    """Check agent guidance links, repo paths, and env vars against codebase."""
-    docs = iter_agent_doc_files(repo)
-    if not docs:
-        return []
+def _strip_inline_markdown(text: str) -> str:
+    text = _MD_LINK_INLINE_RE.sub(r"\1", text)
+    return re.sub(r"[`*_~]", "", text)
 
-    top_dirs = {
-        p.name
-        for p in repo.iterdir()
-        if p.is_dir() and p.name not in EPHEMERAL_DIRS
-    }
-    candidate_prefixes = _package_prefixes(repo)
-    active_prefixes, code_env_vars = _scan_code_env_vars(
-        repo, candidate_prefixes
+
+def _github_slug(text: str) -> str:
+    cleaned = _strip_inline_markdown(text).lower()
+    cleaned = re.sub(r"[^a-z0-9\s_-]", "", cleaned)
+    return re.sub(r"\s+", "-", cleaned)
+
+
+def _alnum_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _strip_inline_markdown(text).lower())
+
+
+def _collect_file_anchors(path: Path) -> tuple[set[str], set[str]]:
+    heading_anchors: set[str] = set()
+    html_anchors: set[str] = set()
+    try:
+        lines = path.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines()
+    except OSError:
+        return heading_anchors, html_anchors
+    slug_counts: dict[str, int] = {}
+    for _lineno, line in _iter_unfenced_lines(lines):
+        match = _ATX_HEADING_RE.match(line)
+        if match:
+            heading = re.sub(r"\s+#+\s*$", "", match.group(1)).strip()
+            base = _github_slug(heading)
+            if base:
+                count = slug_counts.get(base, 0)
+                slug_counts[base] = count + 1
+                suffix = "" if count == 0 else f"-{count}"
+                slug = f"{base}{suffix}"
+                heading_anchors.add(slug)
+                alnum = _alnum_slug(slug)
+                if alnum:
+                    heading_anchors.add(alnum)
+        for tag in _HTML_TAG_RE.findall(line):
+            for attr in _HTML_ANCHOR_RE.finditer(tag):
+                value = (
+                    attr.group(1)
+                    if attr.group(1) is not None
+                    else attr.group(2)
+                )
+                if value:
+                    html_anchors.add(value)
+                    html_anchors.add(value.lower())
+    return heading_anchors, html_anchors
+
+
+def _anchor_is_valid(
+    anchor: str,
+    heading_anchors: set[str],
+    html_anchors: set[str],
+) -> bool:
+    candidate = unquote(anchor)
+    if candidate in html_anchors or candidate.lower() in html_anchors:
+        return True
+    lower = candidate.lower()
+    return (
+        lower in heading_anchors
+        or _github_slug(candidate) in heading_anchors
+        or _alnum_slug(candidate) in heading_anchors
     )
 
+
+def _lexical_rel_posix(repo: Path, path: Path) -> str:
+    try:
+        rel = os.path.relpath(path, repo)
+    except ValueError:
+        return path.as_posix()
+    return Path(rel).as_posix()
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote: str | None = None
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < len(value) and value[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or value[i - 1].isspace()):
+            return value[:i].rstrip()
+        i += 1
+    return value
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    value = _strip_yaml_comment(raw.strip()).strip()
+    if not value:
+        return ""
+    if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value[1:-1]
+        return parsed if isinstance(parsed, str) else value[1:-1]
+    return value
+
+
+def _parse_skill_frontmatter(
+    frontmatter: list[str],
+) -> tuple[dict[str, str], list[int]]:
+    data: dict[str, str] = {}
+    invalid_lines: list[int] = []
+    i = 0
+    while i < len(frontmatter):
+        line = frontmatter[i]
+        lineno = i + 2
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if line[:1].isspace():
+            i += 1
+            continue
+        if ":" not in line:
+            invalid_lines.append(lineno)
+            i += 1
+            continue
+        key, raw_value = line.split(":", 1)
+        key = key.strip()
+        raw_value = raw_value.strip()
+        style_value = _strip_yaml_comment(raw_value).strip()
+        if _BLOCK_SCALAR_RE.match(style_value):
+            style = style_value[0]
+            i += 1
+            block: list[str] = []
+            while i < len(frontmatter):
+                nxt = frontmatter[i]
+                if not nxt.strip():
+                    block.append("")
+                    i += 1
+                    continue
+                if nxt[:1].isspace():
+                    block.append(nxt)
+                    i += 1
+                    continue
+                break
+            nonblank = [item for item in block if item.strip()]
+            if nonblank:
+                min_indent = min(
+                    len(item) - len(item.lstrip()) for item in nonblank
+                )
+                dedented = [
+                    item[min_indent:] if item.strip() else ""
+                    for item in block
+                ]
+            else:
+                dedented = ["" for _ in block]
+            while dedented and dedented[-1] == "":
+                dedented.pop()
+            if style == "|":
+                value = "\n".join(dedented)
+            else:
+                value = " ".join(item for item in dedented if item)
+            if key:
+                data[key] = value
+            continue
+        if key:
+            data[key] = _parse_yaml_scalar(raw_value)
+        i += 1
+    return data, invalid_lines
+
+
+def _ignore_walk_error(_error: OSError) -> None:
+    return None
+
+
+def _check_skill_frontmatter(
+    doc: Path,
+    rel_doc: str,
+    skill_name: str,
+    add: Callable[[str, str], None],
+) -> None:
+    try:
+        lines = doc.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines()
+    except OSError:
+        return
+    if not lines or lines[0].strip() != "---":
+        return
+    closing: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            closing = idx
+            break
+    if closing is None:
+        add(rel_doc, f"{rel_doc}:1: unclosed YAML frontmatter in SKILL.md")
+        return
+    data, invalid_lines = _parse_skill_frontmatter(lines[1:closing])
+    for lineno in invalid_lines:
+        add(rel_doc, f"{rel_doc}:{lineno}: invalid YAML frontmatter")
+    name = data.get("name", "")
+    if (
+        not name
+        or len(name) > 64
+        or _SKILL_NAME_RE.fullmatch(name) is None
+        or name != skill_name
+    ):
+        add(
+            rel_doc,
+            f"{rel_doc}:1: skill frontmatter name {name!r} must match "
+            f"directory {skill_name!r} (lowercase-hyphenated, <=64 chars)",
+        )
+    description = data.get("description", "")
+    if not description.strip() or len(description) > 1024:
+        add(
+            rel_doc,
+            f"{rel_doc}:1: skill frontmatter missing or oversized description",
+        )
+
+
+def _check_skill_docs(
+    repo: Path,
+    add: Callable[[str, str], None],
+) -> None:
+    for rel_dir in _SKILL_DIRS:
+        base = repo / rel_dir
+        if base.is_symlink() and not base.exists():
+            rel_link = _lexical_rel_posix(repo, base)
+            add(rel_link, f"{rel_link}: broken skill symlink target")
+            continue
+        if not base.is_dir():
+            continue
+        for root, dirnames, filenames in os.walk(
+            base,
+            topdown=True,
+            followlinks=False,
+            onerror=_ignore_walk_error,
+        ):
+            dirnames.sort()
+            for name in [*dirnames, *sorted(filenames)]:
+                entry = Path(root) / name
+                if entry.is_symlink() and not entry.exists():
+                    rel_link = _lexical_rel_posix(repo, entry)
+                    add(rel_link, f"{rel_link}: broken skill symlink target")
+        try:
+            children = sorted(base.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for skill_dir in children:
+            if not skill_dir.is_dir():
+                continue
+            skill_doc = skill_dir / "SKILL.md"
+            if not skill_doc.is_file():
+                continue
+            rel_doc = _lexical_rel_posix(repo, skill_doc)
+            _check_skill_frontmatter(
+                skill_doc, rel_doc, skill_dir.name, add
+            )
+
+
+def check_repo_agent_docs(repo: Path) -> list[str]:
+    """Check agent guidance links, repo paths, and env vars against codebase."""
     findings: list[str] = []
     seen: set[tuple[str, str]] = set()
 
@@ -335,6 +610,22 @@ def check_repo_agent_docs(repo: Path) -> list[str]:
         seen.add(key)
         findings.append(item)
 
+    docs = iter_agent_doc_files(repo)
+    if not docs:
+        _check_skill_docs(repo, add)
+        return findings
+
+    top_dirs = {
+        p.name
+        for p in repo.iterdir()
+        if p.is_dir() and p.name not in EPHEMERAL_DIRS
+    }
+    candidate_prefixes = _package_prefixes(repo)
+    active_prefixes, code_env_vars = _scan_code_env_vars(
+        repo, candidate_prefixes
+    )
+    anchor_cache: dict[Path, tuple[set[str], set[str]]] = {}
+
     for doc in docs:
         rel_doc = _rel_posix(repo, doc)
         try:
@@ -344,6 +635,20 @@ def check_repo_agent_docs(repo: Path) -> list[str]:
         except OSError:
             continue
         for lineno, line in _iter_unfenced_lines(raw_lines):
+            if doc.name == "CLAUDE.md":
+                import_match = _CLAUDE_IMPORT_RE.match(line)
+                if import_match:
+                    imp = import_match.group(1)
+                    if not (
+                        (doc.parent / imp).is_file()
+                        or (repo / imp.lstrip("./")).is_file()
+                    ):
+                        add(
+                            rel_doc,
+                            f"{rel_doc}:{lineno}: broken CLAUDE.md @import "
+                            f"`{imp}`",
+                        )
+
             if (
                 _EXTERNAL_RE.search(line)
                 or _NEGATION_RE.search(line)
@@ -353,30 +658,66 @@ def check_repo_agent_docs(repo: Path) -> list[str]:
 
             # (a) Relative Markdown links.
             for m in _LINK_RE.finditer(line):
-                target = m.group(1).strip()
-                if target.startswith("<") and target.endswith(">"):
-                    target = target[1:-1].strip()
-                if "#" in target:
-                    target = target.split("#", 1)[0]
-                if "?" in target:
-                    target = target.split("?", 1)[0]
-                if not target or target == "#":
+                raw_target = m.group(1).strip()
+                target_text = raw_target
+                if target_text.startswith("<") and target_text.endswith(">"):
+                    target_text = target_text[1:-1].strip()
+                if "#" in target_text:
+                    target_path, anchor = target_text.split("#", 1)
+                else:
+                    target_path, anchor = target_text, ""
+                target_path = target_path.split("?", 1)[0]
+                anchor = anchor.split("?", 1)[0]
+                if not target_path and not anchor:
                     continue
-                low = target.lower()
+                low = target_path.lower()
                 if low.startswith(
                     ("http://", "https://", "mailto:", "file://")
                 ):
                     continue
-                if any(ch in target for ch in "*?<>[]{}$"):
+                if any(ch in target_path for ch in "*?<>[]{}$"):
                     continue
-                if not (
-                    (doc.parent / target).exists()
-                    or (repo / target.lstrip("./")).exists()
+
+                resolved_target: Path | None = None
+                if target_path:
+                    local_target = doc.parent / target_path
+                    repo_target = repo / target_path.lstrip("./")
+                    if local_target.exists():
+                        resolved_target = local_target
+                    elif repo_target.exists():
+                        resolved_target = repo_target
+                    if resolved_target is None:
+                        add(
+                            rel_doc,
+                            f"{rel_doc}:{lineno}: broken relative link "
+                            f"target `{target_path}`",
+                        )
+                        continue
+                elif anchor:
+                    resolved_target = doc
+
+                if (
+                    anchor
+                    and not _LINE_ANCHOR_RE.match(anchor)
+                    and not any(ch in anchor for ch in "*?<>[]{}$")
+                    and resolved_target is not None
+                    and resolved_target.is_file()
+                    and resolved_target.suffix.lower() in {".md", ".mdc"}
                 ):
-                    add(
-                        rel_doc,
-                        f"{rel_doc}:{lineno}: broken relative link target `{target}`",
-                    )
+                    cache_key = resolved_target.resolve()
+                    if cache_key not in anchor_cache:
+                        anchor_cache[cache_key] = _collect_file_anchors(
+                            resolved_target
+                        )
+                    heading_anchors, html_anchors = anchor_cache[cache_key]
+                    if not _anchor_is_valid(
+                        anchor, heading_anchors, html_anchors
+                    ):
+                        add(
+                            rel_doc,
+                            f"{rel_doc}:{lineno}: broken heading anchor "
+                            f"`#{anchor}` in link `{raw_target}`",
+                        )
 
             # (b) Backtick spans: path and env-var references.
             for m in _BACKTICK_RE.finditer(line):
@@ -431,4 +772,5 @@ def check_repo_agent_docs(repo: Path) -> list[str]:
                             f"exist: `{cand}`",
                         )
 
+    _check_skill_docs(repo, add)
     return findings
