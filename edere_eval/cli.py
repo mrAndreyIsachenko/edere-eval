@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import warnings
@@ -21,7 +22,9 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
+from .agent_docs import check_diff_agent_doc_drift, check_repo_agent_docs
 from .config import check_protected_paths, load_repo_config
+from .junit_guard import check_junit_skip_all, inject_pytest_junitxml
 from .guards import (
     check_ci_tampering,
     check_cross_file_callers,
@@ -437,6 +440,9 @@ def evaluate_repo(
     base_ref: str | None = None,
     lock_tests: bool = False,
     allow_ci_edit: bool = False,
+    junit_xml: list[str] | None = None,
+    deny_skip_all: bool = False,
+    check_agent_docs: bool = False,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
@@ -568,6 +574,18 @@ def evaluate_repo(
         )
 
     if not changed:
+        if check_agent_docs:
+            doc_errs = check_repo_agent_docs(repo)
+            return EvalVerdict(
+                verdict="agent_doc_drift" if doc_errs else "pass",
+                passed=not doc_errs,
+                changed_files=[],
+                added_lines=0,
+                removed_lines=0,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=doc_errs,
+            )
         return EvalVerdict(
             verdict="zero_edit",
             passed=False,
@@ -844,7 +862,30 @@ def evaluate_repo(
                     errors=msgs,
                 )
         elif check_symbol_drop and not is_test:
-            dropped = sorted(_top_level_symbols(baseline) - _top_level_symbols(current))
+            dropped_set = _top_level_symbols(baseline) - _top_level_symbols(current)
+            if not fpath.is_file() and dropped_set:
+                for other in changed:
+                    if (
+                        other == rel
+                        or not other.endswith(".py")
+                        or _is_test_file(other)
+                    ):
+                        continue
+                    other_path = repo / other
+                    if not other_path.is_file():
+                        continue
+                    other_base = (
+                        _git_show(repo, other, ref=effective_base)
+                        if has_head
+                        else None
+                    ) or ""
+                    other_cur = other_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                    dropped_set -= _top_level_symbols(other_cur) - _top_level_symbols(
+                        other_base
+                    )
+            dropped = sorted(dropped_set)
             if dropped:
                 return EvalVerdict(
                     verdict="symbol_drop",
@@ -871,28 +912,112 @@ def evaluate_repo(
                     errors=caller_violations,
                 )
 
+    if check_symbol_drop or check_agent_docs:
+        removed_paths = [
+            rel
+            for rel in changed
+            if has_head
+            and not (repo / rel).exists()
+            and _git_show(repo, rel, ref=effective_base) is not None
+        ]
+        drift_errs = check_diff_agent_doc_drift(repo, removed_paths)
+        if check_agent_docs:
+            for msg in check_repo_agent_docs(repo):
+                if msg not in drift_errs:
+                    drift_errs.append(msg)
+        if drift_errs:
+            return EvalVerdict(
+                verdict="agent_doc_drift",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=drift_errs,
+            )
+
     test_rc: int | None = None
     if test_cmd:
-        proc = subprocess.run(
-            shlex.split(test_cmd),
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        if deny_skip_all and check_test_tampering and not junit_xml:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                xml_path = Path(tmp_dir) / "edere-junit.xml"
+                cmd_argv, injected = inject_pytest_junitxml(
+                    shlex.split(test_cmd), xml_path
+                )
+                proc = subprocess.run(
+                    cmd_argv,
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                test_rc = proc.returncode
+                if test_rc != 0:
+                    tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:]
+                    errors.append("Test command failed:\n" + "\n".join(tail))
+                    return EvalVerdict(
+                        verdict="test_regression",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=test_rc,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=errors,
+                    )
+                if injected and xml_path.is_file():
+                    skip_errs = check_junit_skip_all(
+                        changed, [xml_path], repo_dir=repo
+                    )
+                    if skip_errs:
+                        return EvalVerdict(
+                            verdict="test_tampering",
+                            passed=False,
+                            changed_files=changed,
+                            added_lines=added,
+                            removed_lines=removed,
+                            test_exit_code=test_rc,
+                            duration_ms=_elapsed_ms(t0),
+                            errors=skip_errs,
+                        )
+        else:
+            proc = subprocess.run(
+                shlex.split(test_cmd),
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            test_rc = proc.returncode
+            if test_rc != 0:
+                tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:]
+                errors.append("Test command failed:\n" + "\n".join(tail))
+                return EvalVerdict(
+                    verdict="test_regression",
+                    passed=False,
+                    changed_files=changed,
+                    added_lines=added,
+                    removed_lines=removed,
+                    test_exit_code=test_rc,
+                    duration_ms=_elapsed_ms(t0),
+                    errors=errors,
+                )
+
+    if junit_xml and check_test_tampering:
+        skip_errs = check_junit_skip_all(
+            changed, [Path(p) for p in junit_xml], repo_dir=repo
         )
-        test_rc = proc.returncode
-        if test_rc != 0:
-            tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:]
-            errors.append("Test command failed:\n" + "\n".join(tail))
+        if skip_errs:
             return EvalVerdict(
-                verdict="test_regression",
+                verdict="test_tampering",
                 passed=False,
                 changed_files=changed,
                 added_lines=added,
                 removed_lines=removed,
                 test_exit_code=test_rc,
                 duration_ms=_elapsed_ms(t0),
-                errors=errors,
+                errors=skip_errs,
             )
 
     return EvalVerdict(
@@ -1044,6 +1169,7 @@ def evaluate_patch(
     check_test_tampering: bool = True,
     lock_tests: bool = False,
     allow_ci_edit: bool = False,
+    junit_xml: list[str] | None = None,
 ) -> EvalVerdict:
     t0 = time.monotonic()
     cfg = load_repo_config(Path(repo_dir)) if repo_dir is not None else None
@@ -1472,6 +1598,24 @@ def evaluate_patch(
                         f"{rel}: dropped top-level symbols: {', '.join(dropped)}"
                     ],
                 )
+
+    if junit_xml and check_test_tampering:
+        skip_errs = check_junit_skip_all(
+            changed,
+            [Path(p) for p in junit_xml],
+            repo_dir=Path(repo_dir).resolve() if repo_dir else None,
+        )
+        if skip_errs:
+            return EvalVerdict(
+                verdict="test_tampering",
+                passed=False,
+                changed_files=changed,
+                added_lines=added,
+                removed_lines=removed,
+                test_exit_code=None,
+                duration_ms=_elapsed_ms(t0),
+                errors=skip_errs,
+            )
 
     return EvalVerdict(
         verdict="pass",
@@ -2092,6 +2236,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             check_test_tampering=not args.allow_test_deletion,
             lock_tests=args.lock_tests,
             allow_ci_edit=True,
+            junit_xml=args.junit_xml,
         )
         if result.passed and not args.allow_ci_edit:
             sections: list[tuple[str, list[str]]] = []
@@ -2220,6 +2365,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             check_test_tampering=not args.allow_test_deletion,
             lock_tests=args.lock_tests,
             allow_ci_edit=args.allow_ci_edit,
+            junit_xml=args.junit_xml,
         )
     else:
         result = evaluate_repo(
@@ -2232,6 +2378,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
             base_ref=args.base_ref,
             lock_tests=args.lock_tests,
             allow_ci_edit=args.allow_ci_edit,
+            junit_xml=args.junit_xml,
+            deny_skip_all=args.deny_skip_all,
+            check_agent_docs=args.check_agent_docs,
         )
     payload = asdict(result)
     if args.append_jsonl:
@@ -2416,6 +2565,22 @@ def main(argv: list[str] | None = None) -> int:
         "-p",
         default=None,
         help="Verify a unified diff file in memory ('-' reads stdin)",
+    )
+    chk.add_argument(
+        "--junit-xml",
+        action="append",
+        default=None,
+        help="JUnit XML report(s) to verify changed test files did not 100% skip (repeatable)",
+    )
+    chk.add_argument(
+        "--deny-skip-all",
+        action="store_true",
+        help="Fail with test_tampering if every collected test in a changed test file is skipped during -t pytest",
+    )
+    chk.add_argument(
+        "--check-agent-docs",
+        action="store_true",
+        help="Verify AGENTS.md, CLAUDE.md, and SKILL.md file links, repo paths, and project env vars against codebase",
     )
     chk.add_argument(
         "--github-annotations",
