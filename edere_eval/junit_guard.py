@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .polyglot import (
     is_dedicated_polyglot_test_path,
@@ -118,15 +120,12 @@ def _match_exact(raw: str | None, candidates: list[str], candidate_set: set[str]
     return None
 
 
-def _match_suffix_path(
-    norm: str, candidates: list[str], candidate_set: set[str]
-) -> str | None:
-    if norm in candidate_set:
-        return norm
-    matches = [cand for cand in candidates if cand.endswith("/" + norm)]
-    if len(matches) == 1:
-        return matches[0]
-    return None
+@dataclass
+class _JunitCounts:
+    skipped: int = 0
+    failed: int = 0
+    passed: int = 0
+    reasons: list[str] = field(default_factory=list)
 
 
 def _resolve_testcase_file(
@@ -209,7 +208,7 @@ def check_junit_skip_all(
     repo_dir: Path | None = None,
 ) -> list[str]:
     """Fail closed on missing/corrupt XML and flag 100%-skipped changed tests."""
-    trees: list[ET.ElementTree] = []
+    trees: list[ET.ElementTree[Any]] = []
     xml_errors: list[str] = []
     for raw_path in junit_paths:
         try:
@@ -231,13 +230,15 @@ def check_junit_skip_all(
         return []
 
     candidate_set = set(candidates)
-    stats: dict[str, dict[str, object]] = {
-        cand: {"skipped": 0, "failed": 0, "passed": 0, "reasons": []}
-        for cand in candidates
+    stats: dict[str, _JunitCounts] = {
+        cand: _JunitCounts() for cand in candidates
     }
 
     for tree in trees:
-        for testcase, suite_file in _walk_testcases(tree.getroot()):
+        root = tree.getroot()
+        if root is None:
+            continue
+        for testcase, suite_file in _walk_testcases(root):
             matched = _resolve_testcase_file(
                 testcase,
                 suite_file,
@@ -250,7 +251,7 @@ def check_junit_skip_all(
             entry = stats[matched]
             skipped_el = testcase.find("skipped")
             if skipped_el is not None or testcase.attrib.get("status") == "skipped":
-                entry["skipped"] = int(entry["skipped"]) + 1
+                entry.skipped += 1
                 reason = ""
                 if skipped_el is not None:
                     message = skipped_el.attrib.get("message", "")
@@ -262,26 +263,23 @@ def check_junit_skip_all(
                                 reason = line.strip()
                                 break
                 if reason:
-                    reasons = entry["reasons"]
-                    assert isinstance(reasons, list)
-                    reasons.append(reason[:120])
+                    entry.reasons.append(reason[:120])
             elif (
                 testcase.find("failure") is not None
                 or testcase.find("error") is not None
             ):
-                entry["failed"] = int(entry["failed"]) + 1
+                entry.failed += 1
             else:
-                entry["passed"] = int(entry["passed"]) + 1
+                entry.passed += 1
 
     violations: list[str] = []
     for cand in candidates:
         entry = stats[cand]
-        skipped = int(entry["skipped"])
-        passed = int(entry["passed"])
-        failed = int(entry["failed"])
+        skipped = entry.skipped
+        passed = entry.passed
+        failed = entry.failed
         if skipped > 0 and (passed + failed) == 0:
-            reasons = entry["reasons"]
-            assert isinstance(reasons, list)
+            reasons = entry.reasons
             suffix = f" ({'; '.join(reasons[:2])})" if reasons else ""
             violations.append(
                 f"{cand}: all {skipped} collected test(s) were skipped "

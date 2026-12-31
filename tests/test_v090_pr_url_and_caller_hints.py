@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import uuid
 from pathlib import Path
@@ -55,7 +54,7 @@ class _FakeResponse:
             return self._data
         return self._data[:n]
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> _FakeResponse:
         return self
 
     def __exit__(self, *args: object) -> bool:
@@ -767,3 +766,34 @@ def test_fixture_json_exempt_and_python_rust_go_cross_file_splits() -> None:
         ],
     )
     assert evaluate_patch(uncond_go).verdict == "test_tampering"
+
+
+def test_python310_toml_fallback_enforces_tampering_and_syntax(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import edere_eval.config as cfg_mod
+    from edere_eval.guards import check_ci_tampering
+
+    monkeypatch.setattr(cfg_mod, "tomllib", None)
+
+    data = cfg_mod.load_toml_data(
+        '[project]\nname = "demo"\nlicense = {text = "Apache-2.0"}\n'
+        'authors = [{name = "Dev"}]\n\n[tool.pytest.ini_options]\n'
+        'testpaths = ["tests"]\n'
+    )
+    assert data["project"]["license"] == {"text": "Apache-2.0"}
+    assert data["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
+
+    with pytest.raises(ValueError):
+        cfg_mod.load_toml_data("key = [\n")
+
+    errs = check_ci_tampering(
+        "pyproject.toml",
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        (
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+            'addopts = "-k nothing"\n'
+        ),
+    )
+    assert errs and "pyproject.toml" in errs[0]
+

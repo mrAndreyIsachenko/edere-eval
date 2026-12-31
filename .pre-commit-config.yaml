@@ -1,0 +1,31 @@
+default_stages:
+  - pre-commit
+  - manual
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: f368fb366ff7f2f808dd324b83a6d32267799e19  # frozen: v0.17.2
+    hooks:
+      - id: ruff-check
+  - repo: https://github.com/crate-ci/typos
+    rev: 9023c1f779400877cafdd98052113fc777e2cfdc  # frozen: v1.51.1
+    hooks:
+      - id: typos
+        args: [--force-exclude]
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+  - repo: https://github.com/astral-sh/ty-pre-commit
+    rev: 4f95673fcf4d78d223a13c134eb6b1a4415ff877  # frozen: v1.1.0
+    hooks:
+      - id: ty
+        args: [--no-project, --python-version, "3.10"]
+        files: ^edere_eval/
+  - repo: local
+    hooks:
+      - id: check-dead-code
+        name: Check for unused Python code (unref)
+        language: system
+        entry: uvx unref@0.6.2 edere_eval tests
+        files: \.py$
+        pass_filenames: false

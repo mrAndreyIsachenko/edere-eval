@@ -1,0 +1,8 @@
+[files]
+extend-exclude = ["dist/**"]
+
+[default.extend-words]
+fpr = "fpr"
+
+[default.extend-identifiers]
+_ba = "_ba"
