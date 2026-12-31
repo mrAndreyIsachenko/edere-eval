@@ -164,7 +164,7 @@ def test_negation_external_and_fenced_lines_are_ignored(
         "Never audit legacy `src/old_cli.py`.\n"
         "See `/Users/alice/other` (`scripts/ext.py`).\n"
         "```bash\n"
-        "ede check `src/ghost.py` DEMO_NONEXISTENT_FLAG\n"
+        "edere check `src/ghost.py` DEMO_NONEXISTENT_FLAG\n"
         "[broken](docs/missing.md)\n"
         "```\n",
     )

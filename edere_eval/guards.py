@@ -12,10 +12,7 @@ import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    import tomllib
-except ImportError:  # pragma: no cover
-    tomllib = None
+from .config import load_toml_data
 
 
 def is_tautological_assert(node: ast.AST) -> bool:
@@ -465,7 +462,7 @@ def _signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Sig:
         accepted_kw = set(regular_names) | {a.arg for a in args.kwonlyargs}
     required_kwonly = {
         a.arg
-        for a, d in zip(args.kwonlyargs, args.kw_defaults)
+        for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=False)
         if d is None
     }
     return _Sig(
@@ -992,14 +989,12 @@ def check_ci_tampering(
     if norm == ".codex/config.toml":
         if not current_src.strip():
             return [forbidden]
-        if tomllib is None:
-            return []
         try:
-            base_data = tomllib.loads(baseline_src or "")
+            base_data = load_toml_data(baseline_src or "")
         except Exception:
             base_data = {}
         try:
-            cur_data = tomllib.loads(current_src)
+            cur_data = load_toml_data(current_src)
         except Exception:
             return [forbidden]
         if not isinstance(base_data, dict) or not isinstance(cur_data, dict):
@@ -1019,17 +1014,15 @@ def check_ci_tampering(
             if base_present:
                 return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
             return []
-        if tomllib is None:
-            return []
         try:
-            cur_data = tomllib.loads(current_src)
+            cur_data = load_toml_data(current_src)
         except Exception:
             return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
         if not isinstance(cur_data, dict):
             return [f"{norm}: {_EDERE_WEAKENED_MSG}"]
         if base_present:
             try:
-                base_data = tomllib.loads(base_text)
+                base_data = load_toml_data(base_text)
             except Exception:
                 base_data = {}
             if not isinstance(base_data, dict):
@@ -1041,13 +1034,11 @@ def check_ci_tampering(
         return []
 
     if name == "pyproject.toml":
-        if tomllib is None:
-            return []
         sentinel = object()
 
         def _pytest_section(src: str | None) -> object:
             try:
-                data = tomllib.loads(src or "")
+                data = load_toml_data(src or "")
             except Exception:
                 return sentinel
             tool = data.get("tool")
@@ -1060,7 +1051,7 @@ def check_ci_tampering(
 
         def _edere_section(src: str | None) -> object:
             try:
-                data = tomllib.loads(src or "")
+                data = load_toml_data(src or "")
             except Exception:
                 return sentinel
             tool = data.get("tool")

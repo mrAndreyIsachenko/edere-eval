@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import re
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
-    tomllib = None
+else:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -21,51 +23,305 @@ class EdereConfig:
     test_cmd: str | None = None
 
 
-def _fallback_value(raw: str) -> Any:
-    value = raw.strip()
-    if value in ("true", "false"):
-        return value == "true"
-    if value.startswith("["):
-        return [a or b for a, b in re.findall(r'"([^"]*)"|\'([^\']*)\'', value)]
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    return value
+_INT_RE = re.compile(r"^[+-]?(?:0|[1-9](?:_?\d)*)$")
+_FLOAT_RE = re.compile(
+    r"^[+-]?(?:(?:\d(?:_?\d)*)?\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?"
+    r"|\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*))$"
+)
 
 
-def _fallback_toml(text: str) -> dict:
-    data: dict = {}
-    section = ""
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i].split("#", 1)[0].strip()
-        i += 1
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line.strip("[] ").strip()
-            continue
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        value = value.strip()
-        while value.count("[") > value.count("]") and i < len(lines):
-            value += " " + lines[i].split("#", 1)[0].strip()
-            i += 1
-        target: Any = data
-        if section:
-            for part in section.split("."):
-                target = target.setdefault(part, {})
-                if not isinstance(target, dict):
-                    break
-        if isinstance(target, dict):
-            target[key.strip()] = _fallback_value(value)
-    return data
+class _FallbackTomlParser:
+    """Small TOML subset parser used on Python 3.10 (stdlib only)."""
+
+    def __init__(self, text: str) -> None:
+        self.s = text
+        self.i = 0
+        self.n = len(text)
+
+    def error(self, msg: str) -> None:
+        raise ValueError(f"Invalid TOML: {msg}")
+
+    def skip_inline_ws(self) -> None:
+        while self.i < self.n and self.s[self.i] in " \t":
+            self.i += 1
+
+    def skip_comment(self) -> None:
+        if self.i < self.n and self.s[self.i] == "#":
+            while self.i < self.n and self.s[self.i] != "\n":
+                self.i += 1
+
+    def skip_ws(self) -> None:
+        while self.i < self.n:
+            c = self.s[self.i]
+            if c in " \t\r\n":
+                self.i += 1
+            elif c == "#":
+                self.skip_comment()
+            else:
+                return
+
+    def finish_line(self) -> None:
+        self.skip_inline_ws()
+        self.skip_comment()
+        if self.i < self.n and self.s[self.i] == "\r":
+            self.i += 1
+        if self.i < self.n and self.s[self.i] == "\n":
+            self.i += 1
+            return
+        if self.i < self.n:
+            self.error("unexpected trailing characters")
+
+    def parse_string(self) -> str:
+        quote = self.s[self.i]
+        if self.s.startswith(quote * 3, self.i):
+            delim = quote * 3
+            triple = True
+        else:
+            delim = quote
+            triple = False
+        self.i += len(delim)
+        out: list[str] = []
+        while True:
+            if self.i >= self.n:
+                self.error("unterminated string")
+            if self.s.startswith(delim, self.i):
+                self.i += len(delim)
+                return "".join(out)
+            c = self.s[self.i]
+            if c == "\\" and quote == '"':
+                self.i += 1
+                if self.i >= self.n:
+                    self.error("unterminated escape")
+                e = self.s[self.i]
+                self.i += 1
+                escapes = {
+                    "b": "\b",
+                    "t": "\t",
+                    "n": "\n",
+                    "f": "\f",
+                    "r": "\r",
+                    '"': '"',
+                    "\\": "\\",
+                }
+                if e in escapes:
+                    out.append(escapes[e])
+                elif e in ("u", "U"):
+                    size = 4 if e == "u" else 8
+                    hx = self.s[self.i : self.i + size]
+                    if len(hx) != size or not all(
+                        ch in "0123456789abcdefABCDEF" for ch in hx
+                    ):
+                        self.error("invalid unicode escape")
+                    try:
+                        out.append(chr(int(hx, 16)))
+                    except ValueError:
+                        self.error("invalid unicode escape")
+                    self.i += size
+                elif triple and e in ("\n", "\r"):
+                    if e == "\r" and self.i < self.n and self.s[self.i] == "\n":
+                        self.i += 1
+                    while self.i < self.n and self.s[self.i] in " \t\r\n":
+                        self.i += 1
+                else:
+                    self.error("invalid escape sequence")
+            else:
+                out.append(c)
+                self.i += 1
+
+    def parse_key_path(self) -> list[str]:
+        parts: list[str] = []
+        while True:
+            self.skip_inline_ws()
+            if self.i >= self.n:
+                self.error("expected key")
+            c = self.s[self.i]
+            if c in "\"'":
+                parts.append(self.parse_string())
+            else:
+                start = self.i
+                while self.i < self.n and (
+                    self.s[self.i].isalnum() or self.s[self.i] in "_-"
+                ):
+                    self.i += 1
+                if self.i == start:
+                    self.error("expected key")
+                parts.append(self.s[start : self.i])
+            self.skip_inline_ws()
+            if self.i < self.n and self.s[self.i] == ".":
+                self.i += 1
+                continue
+            return parts
+
+    def parse_value(self) -> Any:
+        self.skip_inline_ws()
+        if self.i >= self.n:
+            self.error("expected value")
+        c = self.s[self.i]
+        if c in "\"'":
+            return self.parse_string()
+        if c == "[":
+            return self.parse_array()
+        if c == "{":
+            return self.parse_inline_table()
+        start = self.i
+        while self.i < self.n and self.s[self.i] not in " \t\r\n#,]}":
+            self.i += 1
+        token = self.s[start : self.i]
+        if not token:
+            self.error("expected value")
+        if token == "true":
+            return True
+        if token == "false":
+            return False
+        clean = token.replace("_", "")
+        if _INT_RE.match(token):
+            try:
+                return int(clean, 10)
+            except ValueError:
+                pass
+        if _FLOAT_RE.match(token) or clean.lower() in (
+            "inf",
+            "+inf",
+            "-inf",
+            "nan",
+            "+nan",
+            "-nan",
+        ):
+            try:
+                return float(clean)
+            except ValueError:
+                pass
+        self.error(f"invalid value {token!r}")
+
+    def parse_array(self) -> list[Any]:
+        self.i += 1  # '['
+        items: list[Any] = []
+        while True:
+            self.skip_ws()
+            if self.i >= self.n:
+                self.error("unterminated array")
+            if self.s[self.i] == "]":
+                self.i += 1
+                return items
+            items.append(self.parse_value())
+            self.skip_ws()
+            if self.i >= self.n:
+                self.error("unterminated array")
+            if self.s[self.i] == ",":
+                self.i += 1
+                continue
+            if self.s[self.i] == "]":
+                self.i += 1
+                return items
+            self.error("expected ',' or ']' in array")
+
+    def parse_inline_table(self) -> dict[str, Any]:
+        self.i += 1  # '{'
+        data: dict[str, Any] = {}
+        while True:
+            self.skip_ws()
+            if self.i >= self.n:
+                self.error("unterminated inline table")
+            if self.s[self.i] == "}":
+                self.i += 1
+                return data
+            keys = self.parse_key_path()
+            self.skip_inline_ws()
+            if self.i >= self.n or self.s[self.i] != "=":
+                self.error("expected '=' in inline table")
+            self.i += 1
+            value = self.parse_value()
+            _set_toml_path(data, keys, value)
+            self.skip_ws()
+            if self.i >= self.n:
+                self.error("unterminated inline table")
+            if self.s[self.i] == ",":
+                self.i += 1
+                continue
+            if self.s[self.i] == "}":
+                self.i += 1
+                return data
+            self.error("expected ',' or '}' in inline table")
+
+
+def _set_toml_path(target: dict[str, Any], keys: list[str], value: Any) -> None:
+    cur = target
+    for key in keys[:-1]:
+        nxt = cur.get(key)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[key] = nxt
+        cur = nxt
+    cur[keys[-1]] = value
+
+
+def _fallback_toml(text: str) -> dict[str, Any]:
+    parser = _FallbackTomlParser(text)
+    data: dict[str, Any] = {}
+    target = data
+    while True:
+        parser.skip_ws()
+        if parser.i >= parser.n:
+            return data
+        if parser.s[parser.i] == "[":
+            if parser.s.startswith("[[", parser.i):
+                parser.i += 2
+                keys = parser.parse_key_path()
+                parser.skip_inline_ws()
+                if not parser.s.startswith("]]", parser.i):
+                    parser.error("malformed array table header")
+                parser.i += 2
+                parser.finish_line()
+                cur: Any = data
+                for key in keys[:-1]:
+                    nxt = cur.get(key)
+                    if not isinstance(nxt, dict):
+                        nxt = {}
+                        cur[key] = nxt
+                    cur = nxt
+                arr = cur.get(keys[-1])
+                if not isinstance(arr, list):
+                    arr = []
+                    cur[keys[-1]] = arr
+                entry: dict[str, Any] = {}
+                arr.append(entry)
+                target = entry
+            else:
+                parser.i += 1
+                keys = parser.parse_key_path()
+                parser.skip_inline_ws()
+                if parser.i >= parser.n or parser.s[parser.i] != "]":
+                    parser.error("malformed section header")
+                parser.i += 1
+                parser.finish_line()
+                cur = data
+                for key in keys:
+                    nxt = cur.get(key)
+                    if not isinstance(nxt, dict):
+                        nxt = {}
+                        cur[key] = nxt
+                    cur = nxt
+                target = cur
+        else:
+            keys = parser.parse_key_path()
+            parser.skip_inline_ws()
+            if parser.i >= parser.n or parser.s[parser.i] != "=":
+                parser.error("expected '=' after key")
+            parser.i += 1
+            value = parser.parse_value()
+            parser.finish_line()
+            _set_toml_path(target, keys, value)
+
+
+def load_toml_data(text: str) -> dict[str, Any]:
+    if sys.version_info >= (3, 11) and tomllib is not None:
+        return tomllib.loads(text)
+    return _fallback_toml(text)
 
 
 def parse_edere_toml_section(text: str, *, is_pyproject: bool = False) -> dict:
     try:
-        data = tomllib.loads(text) if tomllib is not None else _fallback_toml(text)
+        data = load_toml_data(text)
     except Exception:
         return {}
     if not isinstance(data, dict):

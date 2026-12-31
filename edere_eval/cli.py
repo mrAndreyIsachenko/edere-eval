@@ -17,13 +17,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
-
 from .agent_docs import check_diff_agent_doc_drift, check_repo_agent_docs
-from .config import check_protected_paths, load_repo_config
+from .config import check_protected_paths, load_repo_config, load_toml_data
 from .junit_guard import check_junit_skip_all, inject_pytest_junitxml
 from .guards import (
     check_ci_tampering,
@@ -43,7 +38,6 @@ from .polyglot import (
 )
 from .update_check import maybe_notify_pypi_update
 
-CONFLICT_MARKERS = ("<<<<<<< ", "=======\n", ">>>>>>> ")
 _CONFLICT_LINE_RE = re.compile(r"^(?:<{7} |={7}\r?$|>{7} )", re.MULTILINE)
 
 FAILURE_REASONS = frozenset(
@@ -723,9 +717,9 @@ def evaluate_repo(
             except ValueError as exc:
                 errors.append(f"{rel}: invalid JSON: {exc}")
                 broken.add(rel)
-        elif suffix == ".toml" and tomllib is not None:
+        elif suffix == ".toml":
             try:
-                tomllib.loads(raw)
+                load_toml_data(raw)
             except ValueError as exc:
                 errors.append(f"{rel}: invalid TOML: {exc}")
                 broken.add(rel)
@@ -1411,9 +1405,9 @@ def evaluate_patch(
                 json.loads(cur_src)
             except ValueError as exc:
                 syntax_errors.append(f"{rel}: invalid JSON: {exc}")
-        elif suffix == ".toml" and tomllib is not None:
+        elif suffix == ".toml":
             try:
-                tomllib.loads(cur_src)
+                load_toml_data(cur_src)
             except ValueError as exc:
                 syntax_errors.append(f"{rel}: invalid TOML: {exc}")
     if syntax_errors:

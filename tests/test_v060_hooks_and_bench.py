@@ -651,7 +651,9 @@ def test_apache2_license_and_quiet_24h_update_check(tmp_path: Path) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, format: str, *args: object) -> None:
+        def log_message(  # unref: ignore[unused-method]
+            self, format: str, *args: object
+        ) -> None:
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)

@@ -5,11 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v4
-      - run: uv venv && uv pip install -e ".[dev]"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          python-version: "3.12"
+      - run: uvx ruff check edere_eval tests
+      - run: uvx ty check --python-version 3.10 edere_eval
+      - run: uvx unref@0.6.2 edere_eval tests
+      - run: uvx typos
+      - run: uvx --from actionlint-py actionlint
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv venv --python ${{ matrix.python-version }} && uv pip install -e ".[dev]"
       - run: .venv/bin/pytest -q
+      - run: .venv/bin/edere bench

@@ -220,7 +220,7 @@ def _stop_state_path(session_id: str, verdict: str, errors: list[str]) -> tuple[
 def _clear_stop_state(session_id: str) -> None:
     try:
         tmp = Path(tempfile.gettempdir())
-        for path in tmp.glob(f"edere_stop_*.json"):
+        for path in tmp.glob("edere_stop_*.json"):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
@@ -517,7 +517,7 @@ def run_hook(
         raw_cwd = payload["workspace_roots"][0]
     else:
         raw_cwd = "."
-    cwd = Path(raw_cwd).resolve()
+    cwd = Path(raw_cwd or ".").resolve()
     session_id = str(
         payload.get("session_id")
         or payload.get("conversation_id")
