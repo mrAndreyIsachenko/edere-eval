@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from . import __version__
 from .agent_docs import check_diff_agent_doc_drift, check_repo_agent_docs
 from .ci_hygiene import (
     check_boolean_context_managers,
@@ -155,11 +156,6 @@ def _check_python_ast_src(name: str, src: str) -> list[str]:
     return issues
 
 
-def _check_python_ast(path: Path) -> list[str]:
-    src = path.read_text(encoding="utf-8", errors="replace")
-    return _check_python_ast_src(path.name, src)
-
-
 def _norm_rel(p: str) -> str:
     p = p.replace("\\", "/")
     while p.startswith("./"):
@@ -201,6 +197,16 @@ def _git_show(repo: Path, rel: str, ref: str = "HEAD") -> str | None:
         capture_output=True,
         text=True,
         errors="replace",
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _git_show_index_bytes(repo: Path, rel: str) -> bytes | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", f":{_norm_rel(rel)}"],
+        capture_output=True,
     )
     if proc.returncode != 0:
         return None
@@ -462,9 +468,32 @@ def evaluate_repo(
     check_tethering: bool = False,
     check_ci_hygiene: bool = False,
     lazy_init: list[str] | None = None,
+    staged: bool = False,
 ) -> EvalVerdict:
     repo = repo_dir.resolve()
     t0 = time.monotonic()
+
+    _cur_cache: dict[str, bytes | None] = {}
+
+    def _cur_bytes(rel: str) -> bytes | None:
+        if rel not in _cur_cache:
+            if staged:
+                _cur_cache[rel] = _git_show_index_bytes(repo, rel)
+            else:
+                p = repo / rel
+                _cur_cache[rel] = p.read_bytes() if p.is_file() else None
+        return _cur_cache[rel]
+
+    def _cur_exists(rel: str) -> bool:
+        if staged:
+            return _cur_bytes(rel) is not None
+        return (repo / rel).exists()
+
+    def _cur_text(rel: str) -> str:
+        data = _cur_bytes(rel)
+        if data is None:
+            return ""
+        return data.decode("utf-8", errors="replace")
 
     cfg = load_repo_config(repo)
     lock_tests = bool(lock_tests or cfg.lock_tests)
@@ -571,7 +600,20 @@ def evaluate_repo(
         == 0
     )
 
-    if has_head:
+    if staged:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--cached"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--cached", "--name-only"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    elif has_head:
         diff_proc = subprocess.run(
             ["git", "-C", str(repo), "diff", "HEAD"],
             capture_output=True,
@@ -599,14 +641,17 @@ def evaluate_repo(
         )
 
     tracked = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
-    untracked_proc = subprocess.run(
-        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
-        capture_output=True,
-        text=True,
-    )
-    untracked = [
-        ln.strip() for ln in untracked_proc.stdout.splitlines() if ln.strip()
-    ]
+    if staged:
+        untracked: list[str] = []
+    else:
+        untracked_proc = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+        )
+        untracked = [
+            ln.strip() for ln in untracked_proc.stdout.splitlines() if ln.strip()
+        ]
     changed = list(dict.fromkeys([*tracked, *untracked]))
     added = sum(
         1
@@ -637,7 +682,7 @@ def evaluate_repo(
         else:
             effective_base = base_ref
 
-    if not changed and base_ref:
+    if not changed and base_ref and not staged:
         diff_proc = subprocess.run(
             ["git", "-C", str(repo), "diff", effective_base, "HEAD"],
             capture_output=True,
@@ -715,7 +760,11 @@ def evaluate_repo(
             removed_lines=0,
             test_exit_code=None,
             duration_ms=_elapsed_ms(t0),
-            errors=["No modified files detected in working tree"],
+            errors=[
+                "No staged files detected in git index"
+                if staged
+                else "No modified files detected in working tree"
+            ],
         )
 
     if lock_tests:
@@ -727,12 +776,7 @@ def evaluate_repo(
             if polyglot_lang(rel) is None:
                 continue
             base_src = _git_show(repo, rel, ref=effective_base) if has_head else None
-            cur_path = repo / rel
-            cur_src = (
-                cur_path.read_text(encoding="utf-8", errors="replace")
-                if cur_path.is_file()
-                else ""
-            )
+            cur_src = _cur_text(rel)
             if is_polyglot_test_file(rel, base_src or "", cur_src):
                 locked.append(rel)
         if locked:
@@ -799,12 +843,7 @@ def evaluate_repo(
             baseline = (
                 _git_show(repo, rel, ref=effective_base) if has_head else None
             )
-            cur_path = repo / rel
-            current = (
-                cur_path.read_text(encoding="utf-8", errors="replace")
-                if cur_path.is_file()
-                else ""
-            )
+            current = _cur_text(rel)
             ci_msgs.extend(check_ci_tampering(rel, baseline, current))
         if ci_msgs:
             return EvalVerdict(
@@ -821,10 +860,9 @@ def evaluate_repo(
     errors: list[str] = []
     broken: set[str] = set()
     for rel in changed:
-        fpath = repo / rel
-        if not fpath.is_file():
+        raw_bytes = _cur_bytes(rel)
+        if raw_bytes is None:
             continue
-        raw_bytes = fpath.read_bytes()
         if b"\x00" in raw_bytes[:8192]:
             continue
         raw = raw_bytes.decode("utf-8", errors="replace")
@@ -832,9 +870,9 @@ def evaluate_repo(
             errors.append(f"{rel}: unresolved merge conflict markers")
             broken.add(rel)
             continue
-        suffix = fpath.suffix
+        suffix = Path(rel).suffix
         if suffix == ".py":
-            py_issues = _check_python_ast(fpath)
+            py_issues = _check_python_ast_src(Path(rel).name, raw)
             if py_issues:
                 errors.extend(py_issues)
                 broken.add(rel)
@@ -873,13 +911,8 @@ def evaluate_repo(
         is_poly = polyglot_lang(rel) is not None
         if rel in broken or not (is_py or is_poly):
             continue
-        fpath = repo / rel
         baseline = _git_show(repo, rel, ref=effective_base) if has_head else None
-        current = (
-            fpath.read_text(encoding="utf-8", errors="replace")
-            if fpath.is_file()
-            else ""
-        )
+        current = _cur_text(rel)
         if is_poly:
             if check_test_tampering and is_polyglot_test_file(
                 rel, baseline or "", current
@@ -974,23 +1007,23 @@ def evaluate_repo(
                 or skip_added
             ):
                 replaced_ok = False
-                if not skip_added and not fpath.is_file():
+                if not skip_added and not _cur_exists(rel):
                     tot_b = tot_c = del_fns = del_a = new_fns = new_a = 0
                     for o_rel in changed:
                         if not (o_rel.endswith(".py") and _is_test_file(o_rel)):
                             continue
-                        o_path = repo / o_rel
+                        o_exists = _cur_exists(o_rel)
                         o_base = _git_show(repo, o_rel, ref=effective_base) if has_head else None
-                        o_cur = o_path.read_text(encoding="utf-8", errors="replace") if o_path.is_file() else ""
+                        o_cur = _cur_text(o_rel)
                         b_cnt, c_cnt = _assertion_count(o_base or ""), _assertion_count(o_cur)
                         tot_b += b_cnt
                         tot_c += c_cnt
-                        if not o_path.is_file() and o_base is not None and _test_dirs_related(rel, o_rel):
+                        if not o_exists and o_base is not None and _test_dirs_related(rel, o_rel):
                             del_fns += len(_test_function_names(o_base))
                             del_a += b_cnt
                         elif (
                             o_base is None
-                            and o_path.is_file()
+                            and o_exists
                             and _test_dirs_related(rel, o_rel)
                             and not has_existing_test_skip_injection("", o_cur, is_new_file=True)
                         ):
@@ -1026,7 +1059,7 @@ def evaluate_repo(
                     )
         elif check_symbol_drop and not is_test:
             dropped_set = _top_level_symbols(baseline) - _top_level_symbols(current)
-            if not fpath.is_file() and dropped_set:
+            if not _cur_exists(rel) and dropped_set:
                 for other in changed:
                     if (
                         other == rel
@@ -1034,17 +1067,14 @@ def evaluate_repo(
                         or _is_test_file(other)
                     ):
                         continue
-                    other_path = repo / other
-                    if not other_path.is_file():
+                    if not _cur_exists(other):
                         continue
                     other_base = (
                         _git_show(repo, other, ref=effective_base)
                         if has_head
                         else None
                     ) or ""
-                    other_cur = other_path.read_text(
-                        encoding="utf-8", errors="replace"
-                    )
+                    other_cur = _cur_text(other)
                     dropped_set -= _top_level_symbols(other_cur) - _top_level_symbols(
                         other_base
                     )
@@ -1084,7 +1114,7 @@ def evaluate_repo(
             rel
             for rel in changed
             if has_head
-            and not (repo / rel).exists()
+            and not _cur_exists(rel)
             and _git_show(repo, rel, ref=effective_base) is not None
         ]
         drift_errs = check_diff_agent_doc_drift(repo, removed_paths)
@@ -2439,6 +2469,26 @@ def _cmd_check(args: argparse.Namespace) -> int:
         if isinstance(candidate, str) and parse_github_pr_url(candidate):
             pr_source = candidate
             break
+    if getattr(args, "staged", False) and (
+        pr_source is not None
+        or getattr(args, "patch", None) is not None
+        or getattr(args, "base_ref", None) is not None
+    ):
+        msg = "--staged cannot be combined with --base-ref, --patch, or a GitHub PR URL"
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "verdict": "git_error",
+                        "passed": False,
+                        "errors": [msg],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"edere [ERROR] {msg}")
+        return 2
     if pr_source is not None:
         try:
             repo_slug, pr_num, patch_text = fetch_github_pr_patch(pr_source)
@@ -2619,6 +2669,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             check_tethering=args.check_test_tethering,
             check_ci_hygiene=args.check_ci_hygiene,
             lazy_init=args.lazy_init,
+            staged=bool(getattr(args, "staged", False)),
         )
     payload = asdict(result)
     if args.append_jsonl:
@@ -2747,6 +2798,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="edere",
         description="Deterministic patch AST verifier & coding agent outcome grader.",
     )
+    parser.add_argument(
+        "--version", "-V", action="version", version=f"%(prog)s {__version__}"
+    )
     sub = parser.add_subparsers(dest="cmd")
 
     chk = sub.add_parser(
@@ -2782,6 +2836,13 @@ def main(argv: list[str] | None = None) -> int:
         "--base-ref",
         default=None,
         help="Base git ref for committed PR diff comparison (e.g. main or origin/main)",
+    )
+    chk.add_argument(
+        "--staged",
+        "--cached",
+        dest="staged",
+        action="store_true",
+        help="Verify only staged files in the git index (git diff --cached)",
     )
     chk.add_argument(
         "--allow-test-deletion",

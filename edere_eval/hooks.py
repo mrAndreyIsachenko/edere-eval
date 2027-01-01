@@ -51,6 +51,10 @@ _DESTRUCTIVE_CMDS = {
     "truncate",
     "sed",
     "perl",
+    "cp",
+    "ln",
+    "install",
+    "dd",
 }
 _PROTECTED_PATHS = (
     ".git/hooks/pre-commit",
@@ -122,7 +126,13 @@ def check_bash_hook_bypass(command: str) -> list[str]:
         env_violations: list[str] = []
         # Flag environment overrides before stripping assignments.
         for tok in _tokenize(raw_segment):
-            if tok in {"HUSKY=0", "PRE_COMMIT_ALLOW_NO_CONFIG=1"}:
+            if tok in {
+                "HUSKY=0",
+                "HUSKY_SKIP_HOOKS=1",
+                "LEFTHOOK=0",
+                "OVERCOMMIT_DISABLE=1",
+                "PRE_COMMIT_ALLOW_NO_CONFIG=1",
+            }:
                 env_violations.append(
                     f"environment bypass via {tok}"
                 )
@@ -140,8 +150,37 @@ def check_bash_hook_bypass(command: str) -> list[str]:
             i = git_idx + 1
             while i < len(tokens):
                 tok = tokens[i]
-                if tok in {"-C", "-c", "--git-dir", "--work-tree"}:
+                if tok == "-c":
+                    arg = tokens[i + 1] if i + 1 < len(tokens) else ""
+                    if "core.hookspath" in arg.lower():
+                        violations.append("git -c core.hooksPath bypasses hooks")
                     i += 2
+                    continue
+                if tok.startswith("-c") and len(tok) > 2:
+                    if "core.hookspath" in tok[2:].lower():
+                        violations.append("git -c core.hooksPath bypasses hooks")
+                    i += 1
+                    continue
+                if tok == "--config-env":
+                    arg = tokens[i + 1] if i + 1 < len(tokens) else ""
+                    if "core.hookspath" in arg.lower():
+                        violations.append("git -c core.hooksPath bypasses hooks")
+                    i += 2
+                    continue
+                if tok.startswith("--config-env="):
+                    if "core.hookspath" in tok.split("=", 1)[1].lower():
+                        violations.append("git -c core.hooksPath bypasses hooks")
+                    i += 1
+                    continue
+                if tok in {"-C", "--git-dir", "--work-tree"}:
+                    i += 2
+                    continue
+                if (
+                    tok.startswith("--git-dir=")
+                    or tok.startswith("--work-tree=")
+                    or (tok.startswith("-C") and len(tok) > 2)
+                ):
+                    i += 1
                     continue
                 if tok.startswith("-"):
                     i += 1
@@ -193,6 +232,14 @@ def check_bash_hook_bypass(command: str) -> list[str]:
                 violations.append(
                     f"{cmd} modifies protected path: {protected}"
                 )
+        if cmd in {"python", "python3", "node", "ruby", "sh", "bash", "zsh"}:
+            rest = tokens[1:]
+            if "-c" in rest or "-e" in rest:
+                protected = _contains_protected(" ".join(rest))
+                if protected:
+                    violations.append(
+                        f"{cmd} inline script modifies protected path: {protected}"
+                    )
 
     # De-duplicate while preserving order.
     return list(dict.fromkeys(violations))
@@ -704,6 +751,7 @@ def run_hook(
         check_symbol_drop=True,
         lock_tests=eff_lock_tests,
         allow_ci_edit=eff_allow_ci,
+        staged=(effective == "pre-commit"),
     )
     if res.passed or res.verdict == "zero_edit" or (
         res.verdict == "git_error" and effective == "stop"
