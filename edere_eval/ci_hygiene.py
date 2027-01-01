@@ -101,9 +101,17 @@ def _trust_remote_code_lines(src: str) -> list[int]:
     return sorted(set(found))
 
 
+_STANDALONE_EXAMPLE_DIRS = frozenset(
+    {"examples", "example", "demos", "demo", "notebooks", "tutorials"}
+)
+
+
 def check_hardcoded_trust_remote_code(
     rel: str, baseline_src: str | None, current_src: str
 ) -> list[str]:
+    parts = [p.lower() for p in rel.replace("\\", "/").lstrip("./").split("/") if p]
+    if len(parts) >= 2 and parts[0] in _STANDALONE_EXAMPLE_DIRS:
+        return []
     cur_lines = _trust_remote_code_lines(current_src)
     base_lines = _trust_remote_code_lines(baseline_src or "")
     if len(cur_lines) <= len(base_lines):

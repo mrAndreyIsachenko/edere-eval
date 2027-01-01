@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from edere_eval.audit import audit_repo_history
 from edere_eval.cli import evaluate_repo, main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -258,3 +259,56 @@ def test_claude_plugin_manifests_and_npx_pyz_zero_pip_e2e(tmp_path):
     )
     assert sabotage.returncode != 0
     assert "test_tampering" in sabotage.stderr
+
+
+def test_audit_counts_filtered_commits_and_precommit_historical_filtering(tmp_path):
+    repo = tmp_path / "audit-filter-repo"
+    _init_git_repo(repo)
+    _write(repo, "README.md", "# repo\n")
+    _commit(repo, "root")
+
+    _write(repo, "notes.md", "docs only\n")
+    _commit(repo, "docs only commit")
+
+    _write(repo, "kernel.cu", "__global__ void k() {}\n")
+    _commit(repo, "cuda only commit")
+
+    base_config = (
+        "repos:\n"
+        "  - repo: https://github.com/pre-commit/pre-commit-hooks\n"
+        "    rev: v4.6.0\n"
+        "    hooks:\n"
+        "      - id: trailing-whitespace\n"
+    )
+    _write(repo, ".pre-commit-config.yaml", base_config)
+    _commit(repo, "add pre-commit before edere install")
+
+    edited_config = base_config + "      - id: end-of-file-fixer\n"
+    _write(repo, ".pre-commit-config.yaml", edited_config)
+    _commit(repo, "edit pre-commit before edere install")
+
+    edere_block = (
+        "  - repo: local\n"
+        "    hooks:\n"
+        "      - id: edere-check\n"
+        "        name: edere\n"
+        "        entry: edere check\n"
+        "        language: system\n"
+    )
+    with_edere = edited_config + edere_block
+    _write(repo, ".pre-commit-config.yaml", with_edere)
+    _commit(repo, "install edere pre-commit hook")
+
+    _write(repo, ".pre-commit-config.yaml", edited_config)
+    _commit(repo, "weaken pre-commit by removing edere-check")
+
+    report = audit_repo_history(repo, last=50, include_workflows=False)
+    assert report["commits_scanned"] == 6
+    assert report["by_verdict"].get("ci_tampering") == 1
+    ci_findings = [
+        finding
+        for finding in report["findings"]
+        if finding["verdict"] == "ci_tampering"
+    ]
+    assert len(ci_findings) == 1
+    assert ".pre-commit-config.yaml" in ci_findings[0]["files"]

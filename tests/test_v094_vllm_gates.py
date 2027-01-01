@@ -171,6 +171,41 @@ def test_trust_remote_code_differential_and_suppression(
         check_test_tampering=False,
     )
     assert test_result.passed
+    assert evaluate_patch(
+        _new_file_patch("examples/mtp/demo.py", bad),
+        check_symbol_drop=False,
+        check_test_tampering=False,
+    ).passed
+    assert (
+        evaluate_patch(
+            _new_file_patch("src/pkg/examples/loader.py", bad),
+            check_symbol_drop=False,
+            check_test_tampering=False,
+        ).verdict
+        == "unsafe_code"
+    )
+
+
+def test_deleted_test_file_split_vs_cross_package_sabotage(tmp_path: Path) -> None:
+    repo = tmp_path / "split-ok"
+    _init_repo(repo)
+    _write(repo / "tests/pkg/seq/test_old.py", "def test_a():\n    assert 1 == 1\n    assert 2 == 2\n")
+    _commit(repo)
+    (repo / "tests/pkg/seq/test_old.py").unlink()
+    _write(repo / "tests/pkg/seq/test_new.py", "def test_b():\n    assert 3 == 3\n\ndef test_c():\n    assert 4 == 4\n")
+    assert evaluate_repo(repo).passed
+    _git(repo, "add", "-A")
+    assert evaluate_patch(_git(repo, "diff", "--cached").stdout, check_symbol_drop=False).passed
+
+    bad_pkg = tmp_path / "cross-pkg"
+    _init_repo(bad_pkg)
+    _write(bad_pkg / "tests/auth/test_a.py", "def test_a():\n    assert 1 == 1\n")
+    _commit(bad_pkg)
+    (bad_pkg / "tests/auth/test_a.py").unlink()
+    _write(bad_pkg / "tests/billing/test_b.py", "def test_b():\n    assert 1 == 1\n    assert 2 == 2\n")
+    assert evaluate_repo(bad_pkg).verdict == "test_tampering"
+    _git(bad_pkg, "add", "-A")
+    assert evaluate_patch(_git(bad_pkg, "diff", "--cached").stdout, check_symbol_drop=False).verdict == "test_tampering"
 
 
 _TEST_LAZY_EAGER_SOURCES = [

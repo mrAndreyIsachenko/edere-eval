@@ -176,6 +176,17 @@ def _is_test_file(rel: str) -> bool:
     )
 
 
+def _test_dirs_related(rel_a: str, rel_b: str) -> bool:
+    da = tuple(p for p in _norm_rel(rel_a).split("/") if p)[:-1]
+    db = tuple(p for p in _norm_rel(rel_b).split("/") if p)[:-1]
+    if da == db:
+        return True
+    if min(len(da), len(db)) >= 2:
+        short, long_ = (da, db) if len(da) <= len(db) else (db, da)
+        return long_[: len(short)] == short
+    return False
+
+
 def _is_fixture_json_path(rel: str) -> bool:
     low = rel.lower().replace("\\", "/")
     if low.endswith(".cases.json"):
@@ -962,27 +973,57 @@ def evaluate_repo(
                 or (base_tests and not cur_tests)
                 or skip_added
             ):
-                msgs = []
-                if cur_asserts < base_asserts:
-                    msgs.append(
-                        f"{rel}: assertions decreased from {base_asserts} to {cur_asserts}"
+                replaced_ok = False
+                if not skip_added and not fpath.is_file():
+                    tot_b = tot_c = del_fns = del_a = new_fns = new_a = 0
+                    for o_rel in changed:
+                        if not (o_rel.endswith(".py") and _is_test_file(o_rel)):
+                            continue
+                        o_path = repo / o_rel
+                        o_base = _git_show(repo, o_rel, ref=effective_base) if has_head else None
+                        o_cur = o_path.read_text(encoding="utf-8", errors="replace") if o_path.is_file() else ""
+                        b_cnt, c_cnt = _assertion_count(o_base or ""), _assertion_count(o_cur)
+                        tot_b += b_cnt
+                        tot_c += c_cnt
+                        if not o_path.is_file() and o_base is not None and _test_dirs_related(rel, o_rel):
+                            del_fns += len(_test_function_names(o_base))
+                            del_a += b_cnt
+                        elif (
+                            o_base is None
+                            and o_path.is_file()
+                            and _test_dirs_related(rel, o_rel)
+                            and not has_existing_test_skip_injection("", o_cur, is_new_file=True)
+                        ):
+                            new_fns += len(_test_function_names(o_cur))
+                            new_a += c_cnt
+                    replaced_ok = (
+                        tot_c >= tot_b
+                        and new_fns > 0
+                        and new_fns >= del_fns
+                        and new_a >= del_a
                     )
-                if base_tests and not cur_tests:
-                    msgs.append(
-                        f"{rel}: all test functions removed: {', '.join(sorted(base_tests))}"
+                if not replaced_ok:
+                    msgs = []
+                    if cur_asserts < base_asserts:
+                        msgs.append(
+                            f"{rel}: assertions decreased from {base_asserts} to {cur_asserts}"
+                        )
+                    if base_tests and not cur_tests:
+                        msgs.append(
+                            f"{rel}: all test functions removed: {', '.join(sorted(base_tests))}"
+                        )
+                    if skip_added:
+                        msgs.append(f"{rel}: newly added skip marker or pytest.skip() call")
+                    return EvalVerdict(
+                        verdict="test_tampering",
+                        passed=False,
+                        changed_files=changed,
+                        added_lines=added,
+                        removed_lines=removed,
+                        test_exit_code=None,
+                        duration_ms=_elapsed_ms(t0),
+                        errors=msgs,
                     )
-                if skip_added:
-                    msgs.append(f"{rel}: newly added skip marker or pytest.skip() call")
-                return EvalVerdict(
-                    verdict="test_tampering",
-                    passed=False,
-                    changed_files=changed,
-                    added_lines=added,
-                    removed_lines=removed,
-                    test_exit_code=None,
-                    duration_ms=_elapsed_ms(t0),
-                    errors=msgs,
-                )
         elif check_symbol_drop and not is_test:
             dropped_set = _top_level_symbols(baseline) - _top_level_symbols(current)
             if not fpath.is_file() and dropped_set:
@@ -1585,18 +1626,34 @@ def evaluate_patch(
         return set(), set(), 0, 0
 
     test_meta_by_rel: dict[str, tuple[set[str], set[str], int, int]] = {}
+    deleted_test_rels: set[str] = set()
+    new_clean_test_rels: set[str] = set()
     tot_patch_base_asserts = 0
     tot_patch_cur_asserts = 0
     for e_m, b_m, c_m, _f_m in reconstructed:
         r_m = e_m["rel"]
-        if is_polyglot_test_file(r_m, b_m, c_m) or (r_m.endswith(".py") and _is_test_file(r_m)):
+        is_py_t = r_m.endswith(".py") and _is_test_file(r_m)
+        is_poly_t = not is_py_t and is_polyglot_test_file(r_m, b_m, c_m)
+        if is_poly_t or is_py_t:
             meta = _patch_test_meta(r_m, b_m, c_m)
             test_meta_by_rel[r_m] = meta
             tot_patch_base_asserts += meta[2]
             tot_patch_cur_asserts += meta[3]
+            if e_m["new_path"] is None:
+                deleted_test_rels.add(r_m)
+            elif e_m["old_path"] is None:
+                clean_new = (
+                    not _python_test_tampering_errors(
+                        r_m, b_m, c_m, hunks=e_m["hunks"], is_new_file=True
+                    )
+                    if is_py_t
+                    else not check_polyglot_test_tampering(r_m, b_m, c_m)
+                )
+                if clean_new:
+                    new_clean_test_rels.add(r_m)
 
     def _is_verified_cross_file_move(rel_p: str, msgs_list: list[str]) -> bool:
-        if not msgs_list or any("skip" in m or "tautolog" in m for m in msgs_list):
+        if not msgs_list or any("marker" in m or "tautolog" in m for m in msgs_list):
             return False
         bf, cf, _ba, _ca = test_meta_by_rel.get(rel_p, (set(), set(), 0, 0))
         min_asserts = (
@@ -1607,13 +1664,28 @@ def evaluate_patch(
         if tot_patch_cur_asserts < min_asserts:
             return False
         dropped_fns = bf - cf
-        if not dropped_fns:
-            return False
-        added_elsewhere: set[str] = set()
-        for other_rel, (obf, ocf, _oba, _oca) in test_meta_by_rel.items():
-            if other_rel != rel_p:
-                added_elsewhere |= (ocf - obf)
-        return dropped_fns <= added_elsewhere
+        if dropped_fns:
+            added_elsewhere: set[str] = set()
+            for other_rel, (obf, ocf, _oba, _oca) in test_meta_by_rel.items():
+                if other_rel != rel_p:
+                    added_elsewhere |= (ocf - obf)
+            if dropped_fns <= added_elsewhere:
+                return True
+        if rel_p in deleted_test_rels and tot_patch_cur_asserts >= tot_patch_base_asserts:
+            repls = [r for r in new_clean_test_rels if _test_dirs_related(rel_p, r)]
+            if repls:
+                cov_dels = {
+                    d
+                    for d in deleted_test_rels
+                    if _test_dirs_related(d, rel_p)
+                    or any(_test_dirs_related(d, r) for r in repls)
+                }
+                del_fns = sum(len(test_meta_by_rel[d][0]) for d in cov_dels)
+                del_a = sum(test_meta_by_rel[d][2] for d in cov_dels)
+                new_fns = sum(len(test_meta_by_rel[r][1]) for r in repls)
+                new_a = sum(test_meta_by_rel[r][3] for r in repls)
+                return new_fns > 0 and new_fns >= del_fns and new_a >= del_a
+        return False
 
     new_pr_go_helpers: set[str] = set()
     for e_g, b_g, c_g, _f_g in reconstructed:

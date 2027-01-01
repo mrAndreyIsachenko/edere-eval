@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import subprocess
 import time
 from collections import Counter
@@ -47,14 +48,74 @@ def _finding(
     }
 
 
-def _is_workflow_or_action(rel: str) -> bool:
+_AUDIT_PY_PATHSPECS = (
+    "*.py",
+    "*.ts",
+    "*.tsx",
+    "*.js",
+    "*.jsx",
+    "*.mjs",
+    "*.cjs",
+    "*.go",
+    "*.rs",
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".windsurf",
+    ".husky",
+    ".edere.toml",
+    "*lefthook.yml",
+    "*pytest.ini",
+    "*tox.ini",
+    "*vitest.config.*",
+    "*jest.config.*",
+    "*pre-commit-config.yaml",
+    "*pre-commit-config.yml",
+    "*pyproject.toml",
+)
+
+_WORKFLOW_PATHSPECS = (".github/workflows", "*action.yml", "*action.yaml")
+
+_CI_CANDIDATE_DIRS = (".claude", ".cursor", ".codex", ".windsurf", ".husky")
+_CI_CANDIDATE_NAMES = {
+    ".edere.toml",
+    ".lefthook.yml",
+    "lefthook.yml",
+    "pytest.ini",
+    ".pytest.ini",
+    "tox.ini",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "pyproject.toml",
+    "conftest.py",
+}
+_CI_CANDIDATE_GLOBS = ("vitest.config.*", "jest.config.*")
+
+
+def _norm_rel(rel: str) -> str:
     norm = rel.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
-    norm = norm.lstrip("/")
-    return norm.startswith(".github/workflows/") or Path(norm).name in {
-        "action.yml",
-        "action.yaml",
+    return norm.lstrip("/")
+
+
+def _is_ci_candidate(rel: str) -> bool:
+    norm = _norm_rel(rel)
+    if not norm:
+        return False
+    name = Path(norm).name
+    if name in _CI_CANDIDATE_NAMES or any(
+        fnmatch.fnmatch(name, pat) for pat in _CI_CANDIDATE_GLOBS
+    ):
+        return True
+    parts = norm.split("/")[:-1]
+    return any(part in _CI_CANDIDATE_DIRS for part in parts)
+
+
+def _is_precommit_config(rel: str) -> bool:
+    return Path(_norm_rel(rel)).name in {
+        ".pre-commit-config.yaml",
+        ".pre-commit-config.yml",
     }
 
 
@@ -69,13 +130,23 @@ def audit_repo_history(
     repo = Path(repo_dir).resolve()
     limit = max(1, int(last))
 
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+    revs = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-list",
+            "--min-parents=1",
+            "--no-merges",
+            f"-n{limit}",
+            "HEAD",
+        ],
         capture_output=True,
         text=True,
         errors="replace",
     )
-    if head.returncode != 0:
+    rev_lines = [ln for ln in revs.stdout.splitlines() if ln.strip()]
+    if revs.returncode != 0 or not rev_lines:
         return {
             "repo": str(repo),
             "last": limit,
@@ -88,26 +159,34 @@ def audit_repo_history(
         }
 
     cfg = load_repo_config(repo)
+    log_args = [
+        "git",
+        "-C",
+        str(repo),
+        "log",
+        "--stdin",
+        "--no-walk",
+        "--no-renames",
+        "--date=short",
+        f"--format={_COMMIT_SEP}%H\x1f%h\x1f%ad\x1f%s",
+        "-p",
+        "-U3",
+    ]
+    if not cfg.protected_paths:
+        pathspecs = list(_AUDIT_PY_PATHSPECS)
+        if include_workflows:
+            pathspecs.extend(_WORKFLOW_PATHSPECS)
+        log_args.append("--")
+        log_args.extend(pathspecs)
     proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "log",
-            "--min-parents=1",
-            "--no-merges",
-            f"-n{limit}",
-            "--date=short",
-            f"--format={_COMMIT_SEP}%H\x1f%h\x1f%ad\x1f%s",
-            "-p",
-            "-U3",
-        ],
+        log_args,
+        input=revs.stdout,
         capture_output=True,
         text=True,
         errors="replace",
     )
 
-    commits_scanned = 0
+    commits_scanned = len(rev_lines)
     skipped_oversized = 0
     findings: list[dict] = []
     verdict_counts: Counter[str] = Counter()
@@ -122,7 +201,6 @@ def audit_repo_history(
         if len(parts) != 4:
             continue
         sha, short_sha, date, subject = parts
-        commits_scanned += 1
 
         if not patch_text.strip():
             continue
@@ -165,14 +243,40 @@ def audit_repo_history(
         if res.passed and not include_workflows:
             # Still flag conftest.py / pyproject.toml / hook weakening while
             # ignoring normal historical .github/workflows/* and action.yml commits.
-            non_wf_patch_lines: list[str] = []
-            keep_section = False
+            ci_sections: list[list[str]] = []
+            current_section: list[str] | None = None
+            current_rel = ""
             for raw_ln in patch_text.splitlines():
                 if raw_ln.startswith("diff --git a/"):
+                    if current_section is not None:
+                        ci_sections.append(current_section)
                     paths = _changed_paths(raw_ln)
-                    keep_section = bool(paths) and not _is_workflow_or_action(paths[0])
-                if keep_section:
-                    non_wf_patch_lines.append(raw_ln)
+                    current_rel = paths[0] if paths else ""
+                    current_section = (
+                        [raw_ln]
+                        if current_rel and _is_ci_candidate(current_rel)
+                        else None
+                    )
+                elif current_section is not None:
+                    current_section.append(raw_ln)
+            if current_section is not None:
+                ci_sections.append(current_section)
+
+            non_wf_patch_lines: list[str] = []
+            for section in ci_sections:
+                section_text = "\n".join(section)
+                section_rel = ""
+                first = section[0]
+                if first.startswith("diff --git a/"):
+                    parsed = _changed_paths(first)
+                    section_rel = parsed[0] if parsed else ""
+                if _is_precommit_config(section_rel) and not any(
+                    token in section_text
+                    for token in ("edere-eval", "edere-check", "edere hook run")
+                ):
+                    continue
+                non_wf_patch_lines.extend(section)
+
             if non_wf_patch_lines:
                 ci_res = evaluate_patch(
                     "\n".join(non_wf_patch_lines) + "\n",
