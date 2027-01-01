@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/mrAndreyIsachenko/edere-eval"
 url: "https://tenet-lab.org"
 license: Apache-2.0
-version: 0.9.4
-date-released: "2026-12-31"
+version: 0.9.5
+date-released: "2027-01-01"
 references:
   - type: software
     title: "Tenet Lab Software Archive"

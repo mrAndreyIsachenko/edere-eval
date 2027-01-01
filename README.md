@@ -59,7 +59,7 @@ lock_tests = true
 ```yaml
 repos:
   - repo: https://github.com/mrAndreyIsachenko/edere-eval
-    rev: v0.9.4
+    rev: v0.9.5
     hooks:
       - id: edere-check
 ```
@@ -67,7 +67,7 @@ repos:
 **Free GitHub Action Layer-0** (`$0`, local, zero network):
 
 ```yaml
-- uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.9.4
+- uses: mrAndreyIsachenko/edere-eval@v0  # or pin @v0.9.5
 ```
 
 **1-Click Hosted [`edere-guard` GitHub App](https://github.com/apps/edere-guard)** ([tenet-lab.org/edere.html](https://tenet-lab.org/edere.html)) — full cross-file caller/sibling enforcement for cloud agents (Devin, Codex Cloud), Sibling-Route auth invariants, and `0` comment spam on clean PRs (`0` chars vs `18.9 KB/PR` from CodeRabbit and `1.7 KB/PR` from Greptile), with `90.0%` bug/sabotage recall, `0.0%` false-positive rate (`F1 = 0.947`). Install the GitHub App once and every PR is gated at the provider edge, even if an agent has raw host root access or an unguarded token.
@@ -122,7 +122,7 @@ edere stats
 edere bench --json
 ```
 
-### Deterministic Gates (`v0.9.4`)
+### Deterministic Gates (`v0.9.5`)
 
 | Subcommand | Verdict Codes | What It Enforces |
 | :--- | :--- | :--- |
