@@ -1,6 +1,6 @@
 {
   "name": "edere-eval",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "description": "Zero-dependency <25ms anti-sabotage hook gate for Claude Code: blocks --no-verify, skipped/deleted test assertions, broken cross-file callers (Python & TypeScript), and protected migration edits.",
   "author": {
     "name": "Andrey Isachenko",

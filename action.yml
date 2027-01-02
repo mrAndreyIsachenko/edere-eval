@@ -22,6 +22,18 @@ inputs:
     description: 'Optional test command to run after the static AST checks pass.'
     required: false
     default: ''
+  llm-api-key:
+    description: 'Optional BYOK API key (OpenRouter, OpenAI, or VPC vLLM) to run Stage-A cross-file & .edere.toml/AGENTS.md invariant checks inside your runner (0 code sent to Edere Cloud).'
+    required: false
+    default: ''
+  llm-base-url:
+    description: 'OpenAI-compatible base URL for BYOK invariant checks.'
+    required: false
+    default: 'https://openrouter.ai/api/v1'
+  llm-model:
+    description: 'Model ID for BYOK invariant checks.'
+    required: false
+    default: 'deepseek/deepseek-v4.1-flash-1214'
 
 runs:
   using: 'composite'
@@ -34,6 +46,9 @@ runs:
         EDERE_ALLOW_SYMBOL_DROP: ${{ inputs.allow-symbol-drop }}
         EDERE_ALLOW_CI_EDIT: ${{ inputs.allow-ci-edit }}
         EDERE_TEST_COMMAND: ${{ inputs.test-command }}
+        EDERE_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        EDERE_LLM_BASE_URL: ${{ inputs.llm-base-url }}
+        EDERE_LLM_MODEL: ${{ inputs.llm-model }}
       run: |
         set -euo pipefail
 
@@ -61,6 +76,9 @@ runs:
         fi
         if [ -n "${EDERE_TEST_COMMAND}" ]; then
           extra+=(-t "${EDERE_TEST_COMMAND}")
+        fi
+        if [ -n "${EDERE_LLM_API_KEY:-}" ]; then
+          extra+=(--byok-invariants)
         fi
 
         set +e
@@ -90,6 +108,9 @@ runs:
             echo "- Status: BLOCKED (exit ${rc})"
           fi
           echo "- Checked ref: \`${EDERE_BASE_REF}\`"
+          if [ -n "${EDERE_LLM_API_KEY:-}" ]; then
+            echo "- Mode: Layer-0 AST + In-Runner BYOK Stage-A (\`${EDERE_LLM_MODEL}\`, 0 code sent to Edere Cloud)"
+          fi
           echo ""
           if [ "${route_touched}" -eq 1 ] || [ "${changed_count}" -ge 4 ]; then
             echo "Layer-0 verified AST, caller signatures, and test integrity (0 skipped assertions). Cross-file authorization invariants across sibling routes (Sibling-Route Gate) require the hosted webhook App (0 noise comments on clean PRs): [Edere Guard GitHub App](https://github.com/apps/edere-guard)"
